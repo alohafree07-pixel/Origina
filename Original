@@ -264,6 +264,12 @@ FATAL_RETRY_SECONDS = 1800
 KEY_PANEL_CONFIRM = 2
 MSG_TTL = 60
 
+# --- ตรวจเครื่องค้าง (ทั้งเครื่อง ไม่ใช่แค่เกม) ---
+PHONE_FREEZE_CONFIRM = 2          # ทดสอบไม่ผ่านติดกันกี่ครั้งถึงยืนยันว่าเครื่องค้าง
+PHONE_TEST_COOLDOWN = 120         # ระยะห่างขั้นต่ำระหว่างการทดสอบ (วินาที) เมื่อทดสอบผ่านแล้ว
+PHONE_RECOVER_WAIT = 10           # รอหลังรีสตาร์ต SystemUI ก่อนทดสอบซ้ำ (วินาที)
+PHONE_REBOOT_WINDOW = 3 * 3600    # ช่วงเวลานับจำนวนครั้งที่รีบูต (กันรีบูตวน)
+
 NET_CACHE_SECONDS = 30
 DASH_THROTTLE_SECONDS = 0.5
 ROOT_TIMEOUT_DEFAULT = 15
@@ -298,6 +304,10 @@ DEFAULT_CONFIG = {
     "cfg_version": 0,
     "lobby_min_nodes": 25,
     "hang_cpu_checks": 5,
+    "phone_freeze_enabled": True,
+    "phone_freeze_checks": 3,
+    "phone_freeze_reboot": True,
+    "phone_freeze_max_reboots": 2,
 }
 
 CFG = {}
@@ -336,6 +346,10 @@ STATE = {
     "cpu_last": None,
     "mode_discord": False,
     "session_start": 0.0,
+    "phone_freeze_hits": 0,
+    "phone_test_at": 0.0,
+    "phone_alert_at": 0.0,
+    "cap_fail": 0,
 }
 BG_TASKS = set()
 REJOIN_HISTORY = []
@@ -788,6 +802,8 @@ def _dash_status():
                         else "หยุดพักชั่วคราว (Paused)")
     if s.get("net_dropped"):
         return C_ERR, "เน็ตหลุด รอสัญญาณ..."
+    if s.get("phone_freeze_hits", 0) > 0:
+        return C_ERR, f"สงสัยเครื่องค้าง กำลังตรวจยืนยัน ({s['phone_freeze_hits']}/{PHONE_FREEZE_CONFIRM})"
     if s.get("probe_fail", 0) >= PROBE_FAIL_ALERT:
         return C_ERR, "ติดต่อ root ไม่ได้ (ข้ามการตรวจ)"
     if s.get("loop_restarts", 0) > 0:
@@ -824,6 +840,12 @@ def print_bot_dashboard():
     hang_need = int(CFG.get("hang_cpu_checks", 5))
     hang = min(int(STATE.get("hang_count", 0)), hang_need) if hang_need > 0 else 0
 
+    if not CFG.get("phone_freeze_enabled", True):
+        pf_v = f"{C_DIM}ปิดใช้งาน{RESET}"
+    else:
+        pf_need = max(2, int(CFG.get("phone_freeze_checks", 3)))
+        pf_v = bar(min(int(STATE.get("frozen_count", 0)), pf_need), pf_need)
+
     use_dc = bool(STATE.get("mode_discord"))
     net_dot = dot("err" if STATE.get("net_dropped") else "ok")
     if use_dc:
@@ -838,7 +860,7 @@ def print_bot_dashboard():
               else f"{C_WARN}Local {C_DIM}(ไม่ใช้ Discord){RESET}")
     place_v = trim_visible(CFG.get("place_id") or "-", 18)
 
-    n_log = max(3, min(10, rows - 16))
+    n_log = max(3, min(10, rows - 17))
     recent = list(RECENT_LOGS)[-n_log:]
 
     L = [
@@ -854,6 +876,7 @@ def print_bot_dashboard():
         b_sep("ตรวจสอบ"),
         b_row(kv("จอนิ่ง", bar(frozen, frozen_need))),
         b_row(kv("CPU นิ่ง", bar(hang, hang_need) if hang_need > 0 else f"{C_DIM}ปิดใช้งาน{RESET}")),
+        b_row(kv("เครื่องค้าง", pf_v)),
         b_row(f"{net_dot} เน็ต   {dc_dot} {dc_txt}   {key_dot} Key"),
         b_sep("กิจกรรมล่าสุด"),
     ]
@@ -1340,6 +1363,8 @@ def get_status_text():
         return "⏸️ ตอนนี้อยู่ในเกมส์ (ปิดการรีจอย)"
     if STATE.get("net_dropped", False):
         return "🌐 เน็ตหลุด (กำลังรอสัญญาณ...)"
+    if STATE.get("phone_freeze_hits", 0) > 0:
+        return f"🧊 สงสัยเครื่องค้าง (ยืนยัน {STATE['phone_freeze_hits']}/{PHONE_FREEZE_CONFIRM})"
     if STATE.get("probe_fail", 0) >= PROBE_FAIL_ALERT:
         return "🔒 ติดต่อ root ไม่ได้ (ข้ามการตรวจสอบ)"
     if STATE.get("loop_restarts", 0) > 0:
@@ -1654,6 +1679,59 @@ def update_frozen_state(sig):
         STATE["frozen_count"] = 0
         STATE["last_frame_sig"] = sig
 
+def force_reboot_phone():
+    """รีบูตผ่าน init โดยตรง ใช้ได้แม้ system_server ค้าง (svc power reboot จะค้างตามไปด้วย)"""
+    run_root_text(
+        "(sync &); setprop sys.powerctl reboot >/dev/null 2>&1; sleep 4; "
+        "reboot >/dev/null 2>&1; sleep 4; "
+        "echo s > /proc/sysrq-trigger 2>/dev/null; sleep 1; "
+        "echo b > /proc/sysrq-trigger 2>/dev/null", timeout=30)
+
+def phone_freeze_test():
+    """สั่งดึงแถบแจ้งเตือนแล้วดูว่าภาพเปลี่ยนไหม
+    คืน (ผล, รายละเอียด): True=เครื่องปกติ / False=เครื่องค้าง / None=ตัดสินไม่ได้"""
+    f0 = grab_raw_frame()
+    sig0 = frame_signature(f0) if f0 else None
+    expand = (
+        f"{_t(6, 'cmd statusbar expand-notifications')} >/dev/null 2>&1; R=$?; "
+        f"if [ $R -ne 0 ] && [ $R -ne 124 ]; then "
+        f"{_t(6, 'service call statusbar 1')} >/dev/null 2>&1; R=$?; fi; echo RC=$R"
+    )
+    collapse = (f"{_t(5, 'cmd statusbar collapse')} >/dev/null 2>&1 || "
+                f"{_t(5, 'service call statusbar 2')} >/dev/null 2>&1; true")
+    rc, sig1 = None, None
+    try:
+        try:
+            _, out, _ = _su_exec(expand, 20)
+        except subprocess.TimeoutExpired:
+            return False, "คำสั่งระบบค้างไม่ตอบ (system_server ไม่ตอบสนอง)"
+        except Exception as e:
+            return None, f"สั่ง root ไม่ได้: {e!r}"
+        m = re.search(r"RC=(\d+)", out.decode("utf-8", errors="replace"))
+        rc = int(m.group(1)) if m else None
+        time.sleep(1.2)
+        f1 = grab_raw_frame()
+        sig1 = frame_signature(f1) if f1 else None
+    finally:
+        try:
+            _su_exec(collapse, 12)
+        except Exception:
+            pass
+
+    if rc == 124:
+        return False, "คำสั่ง statusbar หมดเวลา (system_server ไม่ตอบสนอง)"
+    if rc != 0:
+        return None, f"สั่ง statusbar ไม่สำเร็จ (rc={rc})"
+    if sig0 is None and sig1 is None:
+        if STATE.get("cap_fail", 0) >= 3:
+            return False, "จับภาพหน้าจอไม่ได้ต่อเนื่อง"
+        return None, "จับภาพหน้าจอไม่ได้"
+    if sig0 is None or sig1 is None:
+        return True, "จับภาพได้บางครั้ง"
+    if sig0 != sig1:
+        return True, "ภาพเปลี่ยนหลังสั่งดึงแถบแจ้งเตือน"
+    return False, "สั่งดึงแถบแจ้งเตือนแล้วภาพไม่เปลี่ยน (ภาพค้าง)"
+
 def run_health_probe(cfg, want_ui=False):
     return batch_root(_build_health_commands(cfg, want_ui), timeout=20)
 
@@ -1742,7 +1820,6 @@ def print_ui(cfg):
     else:
         key_v = f"{dot('err')} {C_DIM}ปิด{RESET}"
 
-    svc_v = service_state_text()
     L = [
         "\033[2J\033[H",
         b_top(),
@@ -1756,7 +1833,6 @@ def print_ui(cfg):
     ] + ([b_row(kv("ขาด", f"{C_WARN}{', '.join(missing)}{RESET}"))] if (not dc and len(missing) < 3) else []) + [
         b_row(kv("Auto RAM", f"{C_VAL}{cfg.get('clear_ram_hours', 1)}{RESET} ชม./รอบ")),
         b_row(kv("แจ้ง Key", key_v)),
-        b_row(kv("บริการ", svc_v)),
         b_row(kv("ข้อมูล", f"{C_OK if STORAGE['ok'] else C_WARN}{short_path(storage_location_text(), max(8, inner - 12))}{RESET}")),
         b_sep("เมนู"),
         _menu_item("1", "ตั้งค่าแมพ (Place ID / VIP)"),
@@ -1765,8 +1841,8 @@ def print_ui(cfg):
         _menu_item("4", "ตั้งเวลา Auto Clear RAM"),
         _menu_item("5", "อ่าน Log (เข้ารหัส)"),
         _menu_item("6", "รีสตาร์ตมือถือ", C_ERR),
-        _menu_item("7", "บริการเบื้องหลัง (Auto-restart)"),
-        _menu_item("8", "ที่เก็บข้อมูล (ตำแหน่ง/ชื่อไฟล์)"),
+        _menu_item("7", "ที่เก็บข้อมูล (ตำแหน่ง/ชื่อไฟล์)"),
+        _menu_item("8", "ตรวจเครื่องค้าง (ภาพค้างทั้งเครื่อง)"),
         _menu_item("0", "ออกจากโปรแกรม", C_DIM),
         b_bot(),
         "",
@@ -1854,6 +1930,26 @@ def menu_4_ram(cfg):
     except ValueError:
         ui_err("ไม่ใช่ตัวเลข")
     pause_enter()
+
+def menu_8_phone_freeze(cfg):
+    ui_screen("ตรวจเครื่องค้าง", "ภาพค้างทั้งเครื่อง + สั่งงานไม่ตอบสนอง")
+    on = cfg.get("phone_freeze_enabled", True)
+    rb = cfg.get("phone_freeze_reboot", True)
+    ui_info(f"ตรวจเครื่องค้าง: {'เปิด' if on else 'ปิด'} | รีสตาร์ตอัตโนมัติ: {'เปิด' if rb else 'ปิด'}")
+    ui_info(f"เริ่มทดสอบเมื่อภาพนิ่ง {cfg.get('phone_freeze_checks', 3)} รอบติด | "
+            f"รีบูตสูงสุด {cfg.get('phone_freeze_max_reboots', 2)} ครั้ง/{PHONE_REBOOT_WINDOW // 3600} ชม.")
+    v = ask("เปิดตรวจเครื่องค้างไหม", " (y/n / Enter = คงเดิม)").lower()
+    if v in ("y", "n"):
+        cfg["phone_freeze_enabled"] = (v == "y")
+    v = ask("รีสตาร์ตเครื่องเองเมื่อกู้ไม่ได้", " (y/n / Enter = คงเดิม)").lower()
+    if v in ("y", "n"):
+        cfg["phone_freeze_reboot"] = (v == "y")
+    n = ask("ภาพนิ่งกี่รอบถึงเริ่มทดสอบ", f" [{cfg.get('phone_freeze_checks', 3)}] (≥2)")
+    if n.isdigit() and int(n) >= 2:
+        cfg["phone_freeze_checks"] = int(n)
+    save_config(cfg)
+    ui_ok("บันทึกเรียบร้อย")
+    time.sleep(1.5)
 
 def spawn(coro):
     t = asyncio.create_task(coro)
@@ -2072,6 +2168,130 @@ def touch_heartbeat():
     STATE["last_heartbeat"] = time.time()
     STATE["bot_unresponsive"] = False
 
+# ---------------------------------------------------------------------------
+# ตรวจเครื่องค้าง (ทั้งเครื่อง)
+# ---------------------------------------------------------------------------
+
+async def _phone_test_async():
+    task = asyncio.ensure_future(_run_pool(phone_freeze_test, hard_timeout=90))
+    while not task.done():
+        touch_heartbeat()
+        await asyncio.wait([task], timeout=5)
+    try:
+        return task.result()
+    except Exception as e:
+        logger.warning(f"phone_freeze_test ผิดพลาด/เกินเวลา: {e!r}")
+        return None, repr(e)
+
+def _recent_phone_reboots():
+    n, now = 0, datetime.now()
+    for h in REJOIN_HISTORY:
+        if h.get("action") != "Phone Freeze Reboot":
+            continue
+        try:
+            t = datetime.strptime(h.get("time", ""), "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+        if 0 <= (now - t).total_seconds() <= PHONE_REBOOT_WINDOW:
+            n += 1
+    return n
+
+async def _phone_freeze_notify(channel, text, temp=False):
+    if not channel:
+        return
+    mentions = " ".join(f"<@{uid}>" for uid in CFG.get("allowed_users", []))
+    kwargs = dict(content=f"{text}\n{mentions}"[:DISCORD_MSG_LIMIT],
+                  allowed_mentions=discord.AllowedMentions(users=True))
+    if temp:
+        kwargs["delete_after"] = MSG_TTL
+    try:
+        await asyncio.wait_for(_safe_send(channel, **kwargs), timeout=REPORT_TIMEOUT)
+    except Exception as e:
+        logger.warning(f"ส่งแจ้งเตือนเครื่องค้างไม่สำเร็จ: {e!r}")
+
+async def recover_phone_freeze(channel, cfg, detail):
+    add_history("Phone Freeze", detail)
+    log("🧊 ยืนยันเครื่องค้าง → ลองรีสตาร์ต SystemUI", RED, force_redraw=True)
+    await aroot("pkill -f com.android.systemui 2>/dev/null || "
+                "killall com.android.systemui 2>/dev/null; true", timeout=10)
+    for _ in range(PHONE_RECOVER_WAIT // 2):
+        touch_heartbeat()
+        await asyncio.sleep(2)
+    ok, _d2 = await _phone_test_async()
+    touch_heartbeat()
+
+    STATE["phone_freeze_hits"] = 0
+    if ok:
+        STATE["frozen_count"] = 0
+        STATE["last_frame_sig"] = None
+        STATE["cap_fail"] = 0
+        add_history("Phone Freeze Recovered", "รีสตาร์ต SystemUI แล้วกลับมาตอบสนอง")
+        log("✅ เครื่องกลับมาตอบสนองแล้ว (รีสตาร์ต SystemUI)", GREEN, force_redraw=True)
+        await _phone_freeze_notify(
+            channel, f"✅ **เครื่องที่ค้างกลับมาตอบสนองแล้ว** (รีสตาร์ต SystemUI)\n-# สาเหตุเดิม: {detail}",
+            temp=True)
+        return
+
+    STATE["phone_test_at"] = time.time() + 600
+    can_reboot = bool(cfg.get("phone_freeze_reboot", True))
+    max_rb = max(1, int(cfg.get("phone_freeze_max_reboots", 2)))
+    if can_reboot and _recent_phone_reboots() < max_rb:
+        add_history("Phone Freeze Reboot", detail)
+        log("🔌 กู้ไม่ได้ → รีสตาร์ตมือถือ", RED, force_redraw=True)
+        await _phone_freeze_notify(
+            channel, f"🧊 **เครื่องค้าง** ({detail})\n🔌 รีสตาร์ต SystemUI ไม่ช่วย → กำลังรีสตาร์ตมือถือ")
+        await asyncio.sleep(1)
+        await asyncio.to_thread(force_reboot_phone)
+        return
+
+    why = ("ปิดรีสตาร์ตอัตโนมัติไว้" if not can_reboot
+           else f"รีสตาร์ตครบ {max_rb} ครั้งใน {PHONE_REBOOT_WINDOW // 3600} ชม. แล้ว (กันรีบูตวน)")
+    log(f"🧊 เครื่องค้างและกู้ไม่ได้ ({why})", RED, force_redraw=True)
+    if time.time() - STATE.get("phone_alert_at", 0.0) >= 1800:
+        STATE["phone_alert_at"] = time.time()
+        await _phone_freeze_notify(
+            channel, f"🧊 **เครื่องค้างและกู้เองไม่ได้** ({detail})\n⚠️ {why} — ต้องไปดูเครื่องด้วยตัวเอง")
+
+async def check_phone_freeze(channel, cfg):
+    """คืน True = กำลังจัดการเครื่องค้างอยู่ ให้ข้าม Rejoin ปกติในรอบนี้"""
+    if not cfg.get("phone_freeze_enabled", True):
+        STATE["phone_freeze_hits"] = 0
+        return False
+    need = max(2, int(cfg.get("phone_freeze_checks", 3)))
+    if STATE.get("frozen_count", 0) < need and STATE.get("cap_fail", 0) < 3:
+        STATE["phone_freeze_hits"] = 0
+        return False
+
+    now = time.time()
+    hits = STATE.get("phone_freeze_hits", 0)
+    if hits == 0 and now - STATE.get("phone_test_at", 0.0) < PHONE_TEST_COOLDOWN:
+        return False
+    STATE["phone_test_at"] = now
+
+    ok, detail = await _phone_test_async()
+    touch_heartbeat()
+
+    if ok is None:
+        STATE["phone_freeze_hits"] = 0
+        logger.info(f"[PHONE] ตัดสินไม่ได้: {detail}")
+        return False
+    if ok:
+        if hits:
+            log("✅ เครื่องยังตอบสนอง (ไม่ใช่เครื่องค้าง)", GREEN)
+        STATE["phone_freeze_hits"] = 0
+        STATE["cap_fail"] = 0
+        logger.info(f"[PHONE] ปกติ: {detail}")
+        return False
+
+    hits += 1
+    STATE["phone_freeze_hits"] = hits
+    log(f"🧊 สงสัยเครื่องค้าง ({hits}/{PHONE_FREEZE_CONFIRM}): {detail}", RED, force_redraw=True)
+    if hits >= PHONE_FREEZE_CONFIRM:
+        await recover_phone_freeze(channel, cfg, detail)
+    return True
+
+# ---------------------------------------------------------------------------
+
 async def do_rejoin(channel, done_message, reason="ไม่ระบุสาเหตุ", force=False):
     if STATE["lock"] is None:
         STATE["lock"] = asyncio.Lock()
@@ -2107,6 +2327,8 @@ async def do_rejoin(channel, done_message, reason="ไม่ระบุสา�
             STATE["bg_count"] = 0
             STATE["cpu_last"] = None
             STATE["hang_count"] = 0
+            STATE["phone_freeze_hits"] = 0
+            STATE["cap_fail"] = 0
             STATE["key_hits"] = 0
             STATE["key_active"] = False
             STATE["last_key_alert"] = 0.0
@@ -2312,6 +2534,104 @@ class RebootConfirmView(discord.ui.View):
     @discord.ui.button(label="❌ ยกเลิก", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction, button):
         await interaction.response.edit_message(content="ยกเลิกแล้ว", view=None)
+
+def _u16(s):
+    """นับความยาวแบบ UTF-16 (Discord นับอีโมจินอก BMP เป็น 2) เพื่อกันเกินลิมิต"""
+    return len(s.encode("utf-16-le")) // 2
+
+def _safe_md(text, limit=160):
+    """ย่อและกันมาร์กดาวน์/การแท็กในข้อความที่มาจากประวัติ"""
+    s = " ".join(str(text).split())
+    if len(s) > limit:
+        s = s[:limit - 1] + "…"
+    try:
+        return discord.utils.escape_mentions(discord.utils.escape_markdown(s))
+    except Exception:
+        return s.replace("`", "'").replace("@", "@\u200b")
+
+def _safe_code(text, limit=40):
+    """ข้อความสำหรับใส่ใน `code` (ห้ามมี backtick และไม่ต้อง escape)"""
+    s = " ".join(str(text).split()).replace("`", "'")
+    return s[:limit] if s else "-"
+
+def build_history_pages(history=None, budget=1700):
+    """แบ่งประวัติทั้งหมด (ใหม่สุดก่อน) เป็นหน้า ๆ หน้าละไม่เกิน budget ตัวอักษร"""
+    history = list(REJOIN_HISTORY if history is None else history)
+    counts = {}
+    for h in history:
+        act = str(h.get("action", "-"))
+        counts[act] = counts.get(act, 0) + 1
+    entries = []
+    for h in reversed(history):
+        t = _safe_code(h.get("time", "-"), 25)
+        a = _safe_md(h.get("action", "-"), 40)
+        r = _safe_md(h.get("reason", "-") or "-", 160)
+        entries.append(f"⏱️ `{t}` **{a}**\n> {r}")
+
+    top = sorted(counts.items(), key=lambda x: -x[1])[:8]
+    summary = "📊 " + " | ".join(f"`{_safe_code(k, 30)}`: {v}" for k, v in top)
+    if len(counts) > len(top):
+        summary += f" | +{len(counts) - len(top)} ประเภท"
+
+    room = budget - 450  # เผื่อส่วนหัว + สรุป
+    pages, cur, size = [], [], 0
+    for e in entries:
+        n = _u16(e) + 1
+        if cur and size + n > room:
+            pages.append(cur)
+            cur, size = [], 0
+        cur.append(e)
+        size += n
+    if cur:
+        pages.append(cur)
+    return pages or [["(ว่าง)"]], summary
+
+class HistoryView(discord.ui.View):
+    def __init__(self, pages, summary, total):
+        super().__init__(timeout=180)
+        self.pages = pages
+        self.summary = summary
+        self.total = total
+        self.i = 0
+        self.origin = None
+        self._sync()
+
+    def _sync(self):
+        self.btn_newer.disabled = self.i <= 0
+        self.btn_older.disabled = self.i >= len(self.pages) - 1
+
+    def render(self):
+        parts = [f"📜 **ประวัติการทำงาน** — {self.total} รายการ • หน้า {self.i + 1}/{len(self.pages)}"]
+        if self.i == 0:
+            parts.append(self.summary)
+        parts.append("─────────────────────")
+        parts.extend(self.pages[self.i])
+        return "\n".join(parts)[:1900]
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if is_authorized(interaction.user.id):
+            return True
+        await interaction.response.send_message("⛔ ไม่มีสิทธิ์", ephemeral=True, delete_after=MSG_TTL)
+        return False
+
+    async def on_timeout(self):
+        if self.origin is not None:
+            try:
+                await self.origin.edit(view=None)
+            except Exception:
+                pass
+
+    @discord.ui.button(label="◀ ใหม่กว่า", style=discord.ButtonStyle.secondary)
+    async def btn_newer(self, interaction, button):
+        self.i = max(0, self.i - 1)
+        self._sync()
+        await interaction.response.edit_message(content=self.render(), view=self)
+
+    @discord.ui.button(label="เก่ากว่า ▶", style=discord.ButtonStyle.secondary)
+    async def btn_older(self, interaction, button):
+        self.i = min(len(self.pages) - 1, self.i + 1)
+        self._sync()
+        await interaction.response.edit_message(content=self.render(), view=self)
 
 class ControlView(discord.ui.View):
     def __init__(self, sync_buttons: bool = True):
@@ -2526,35 +2846,30 @@ class ControlView(discord.ui.View):
 
     @discord.ui.button(label="📜 ประวัติ (History)", style=discord.ButtonStyle.secondary, row=4, custom_id="btn_history")
     async def btn_history(self, interaction, button):
-        await interaction.response.defer()
-        if not REJOIN_HISTORY:
-            add_history("View History", f"โดย {interaction.user.name}: ยังไม่มีประวัติ")
-            return await interaction.followup.send("📜 ยังไม่มีประวัติการทำงาน", delete_after=MSG_TTL)
-
-        counts = {}
-        for h in REJOIN_HISTORY:
-            a = h.get("action", "?")
-            counts[a] = counts.get(a, 0) + 1
-        summary = " | ".join(f"`{k}`: {v}" for k, v in counts.items())
-
-        lines = [
-            f"📜 **ประวัติการทำงาน** — ทั้งหมด **{len(REJOIN_HISTORY)}** รายการ",
-            f"📊 **สรุป:** {summary}",
-            "─────────────────────",
-        ]
-        total = sum(len(x) + 1 for x in lines)
-        for h in reversed(REJOIN_HISTORY[-20:]):
-            t = h.get("time", "-")
-            a = h.get("action", "-")
-            r = str(h.get("reason", "-")).replace("\n", " ")
-            entry = f"⏱️ `{t}` **{a}**\n> {r}"
-            if total + len(entry) + 1 > 1900:
-                lines.append("... (ตัดข้อความ)")
-                break
-            lines.append(entry)
-            total += len(entry) + 1
-        await interaction.followup.send("\n".join(lines)[:DISCORD_MSG_LIMIT], delete_after=MSG_TTL)
-        add_history("View History", f"โดย {interaction.user.name}: ดูประวัติ {min(20, len(REJOIN_HISTORY))} จาก {len(REJOIN_HISTORY)} รายการ")
+        # ตอบ Discord ทันทีก่อน (ต้องภายใน 3 วินาที ไม่งั้นกดแล้วจะไม่มีอะไรขึ้น)
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        except Exception:
+            pass
+        try:
+            snapshot = list(REJOIN_HISTORY)
+            if not snapshot:
+                await interaction.followup.send("📜 ยังไม่มีประวัติการทำงาน", ephemeral=True)
+                return
+            pages, summary = await asyncio.to_thread(build_history_pages, snapshot)
+            view = HistoryView(pages, summary, len(snapshot))
+            view.origin = await interaction.followup.send(
+                view.render(), view=view, ephemeral=True, wait=True,
+                allowed_mentions=discord.AllowedMentions.none())
+        except Exception as e:
+            logger.error("btn_history error:\n%s", traceback.format_exc())
+            log(f"❌ เปิดประวัติไม่สำเร็จ: {e!r}", RED)
+            try:
+                await interaction.followup.send(
+                    f"❌ เปิดประวัติไม่สำเร็จ: `{type(e).__name__}` (ดูรายละเอียดใน Log เมนู 5)",
+                    ephemeral=True)
+            except Exception:
+                pass
 
     @discord.ui.button(label="🗑️ Clear History", style=discord.ButtonStyle.secondary, row=4, custom_id="btn_clear_history")
     async def btn_clear_history(self, interaction, button):
@@ -2570,7 +2885,6 @@ class ControlView(discord.ui.View):
         await interaction.response.send_message(
             "⚠️ ต้องการรีสตาร์ตมือถือจริงหรือไม่?", view=RebootConfirmView(), ephemeral=True, delete_after=MSG_TTL)
 
-SERVICE_NAME = "rbbot"
 _LOCK_FH = [None]
 
 def acquire_instance_lock():
@@ -2610,156 +2924,11 @@ def release_instance_lock():
     except OSError:
         pass
 
-def _prefix():
-    return os.environ.get("PREFIX", "")
-
-def service_dir():
-    return os.path.join(_prefix(), "var", "service", SERVICE_NAME)
-
-def service_installed():
-    return bool(_prefix()) and os.path.isfile(os.path.join(service_dir(), "run"))
-
-def _sv_env():
-    env = dict(os.environ)
-    env["SVDIR"] = os.path.join(_prefix(), "var", "service")
-    return env
-
-def _sv(*args, timeout=15):
-    exe = shutil.which(args[0])
-    if not exe:
-        return 127, ""
-    try:
-        r = subprocess.run([exe] + list(args[1:]), stdin=subprocess.DEVNULL, capture_output=True,
-                           text=True, timeout=timeout, env=_sv_env())
-        return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
-    except Exception as e:
-        return 1, repr(e)
-
-def service_state():
-    if not service_installed():
-        return "none"
-    if not shutil.which("sv"):
-        return "nosv"
-    _, out = _sv("sv", "status", SERVICE_NAME, timeout=5)
-    if out.startswith("run:"):
-        return "run"
-    if out.startswith("down:"):
-        return "down"
-    if "runsv not running" in out or "unable to change to service directory" in out:
-        return "nodaemon"
-    return "unknown"
-
-def service_state_text(st=None):
-    st = st or service_state()
-    return {
-        "run": f"{dot('ok')} {C_OK}ทำงานอยู่{RESET}",
-        "down": f"{dot('warn')} {C_WARN}หยุดอยู่{RESET}",
-        "nodaemon": f"{dot('warn')} {C_WARN}ตัวจัดการยังไม่ทำงาน{RESET}",
-        "nosv": f"{dot('err')} {C_ERR}ไม่พบคำสั่ง sv{RESET}",
-        "unknown": f"{dot('warn')} {C_WARN}ไม่ทราบสถานะ{RESET}",
-        "none": f"{C_DIM}○ ยังไม่ได้ติดตั้ง{RESET}",
-    }.get(st, "-")
-
-def _service_run_script():
-    script = os.path.abspath(__file__)
-    return ("#!" + _prefix() + "/bin/sh\n"
-            "exec 2>&1\n"
-            "sleep 10\n"
-            "cd " + shlex.quote(os.path.dirname(script)) + "\n"
-            "exec " + shlex.quote(sys.executable) + " " + shlex.quote(script) + " --service\n")
-
-def service_install():
-    if not _prefix():
-        return False, "ไม่พบ $PREFIX (ต้องรันภายใน Termux)"
-    if not shutil.which("sv-enable"):
-        ui_info("กำลังติดตั้ง termux-services ...")
-        try:
-            subprocess.run(["pkg", "install", "-y", "termux-services"], timeout=600)
-        except Exception as e:
-            return False, f"ติดตั้ง termux-services ไม่สำเร็จ: {e!r}"
-        if not shutil.which("sv-enable"):
-            return False, "ติดตั้ง termux-services ไม่สำเร็จ (ลองรัน: pkg install termux-services)"
-    d = service_dir()
-    try:
-        os.makedirs(d, exist_ok=True)
-        run_path = os.path.join(d, "run")
-        with open(run_path, "w", encoding="utf-8") as f:
-            f.write(_service_run_script())
-        os.chmod(run_path, 0o755)
-        down = os.path.join(d, "down")
-        if os.path.exists(down):
-            os.remove(down)
-    except OSError as e:
-        return False, f"สร้างไฟล์บริการไม่สำเร็จ: {e!r}"
-    if shutil.which("service-daemon"):
-        _sv("service-daemon", "start", timeout=20)
-    _sv("sv-enable", SERVICE_NAME, timeout=20)
-    time.sleep(6)
-    _sv("sv", "up", SERVICE_NAME, timeout=10)
-    st = service_state()
-    if st == "run":
-        return True, "ติดตั้งและเริ่มบริการแล้ว"
-    if st == "nodaemon":
-        return True, "ติดตั้งแล้ว แต่ตัวจัดการยังไม่ทำงาน — ปิด Termux แล้วเปิดใหม่ 1 ครั้ง"
-    return True, f"ติดตั้งแล้ว (สถานะ: {st})"
-
-def service_control(action):
-    if not service_installed():
-        return False, "ยังไม่ได้ติดตั้งบริการ"
-    rc, out = _sv("sv", action, SERVICE_NAME, timeout=15)
-    if rc != 0:
-        return False, out or "สั่งไม่สำเร็จ"
-    return True, "สั่งเริ่มบริการแล้ว" if action == "up" else "สั่งหยุดบริการแล้ว"
-
-def service_uninstall():
-    if not service_installed():
-        return True, "ยังไม่ได้ติดตั้ง"
-    _sv("sv", "down", SERVICE_NAME, timeout=15)
-    _sv("sv-disable", SERVICE_NAME, timeout=15)
-    shutil.rmtree(service_dir(), ignore_errors=True)
-    return True, "ถอนการติดตั้งบริการแล้ว"
-
-def menu_7_service():
-    while True:
-        st = service_state()
-        ui_screen("บริการเบื้องหลัง", "เปิดบอทใหม่เองเมื่อโปรแกรมพัง (termux-services)")
-        _out(
-            b_top(),
-            b_row(kv("สถานะ", service_state_text(st))),
-            b_sep("เมนู"),
-            _menu_item("1", "ติดตั้ง / เปิดใช้งาน", C_OK),
-            _menu_item("2", "เริ่มบริการ"),
-            _menu_item("3", "หยุดบริการ"),
-            _menu_item("4", "ถอนการติดตั้ง", C_ERR),
-            _menu_item("0", "กลับ", C_DIM),
-            b_bot(),
-            "",
-        )
-        c = ask("เลือก", " [0-4]")
-        if c in ("", "0"):
-            return
-        if c == "1":
-            ok, msg = service_install()
-        elif c == "2":
-            ok, msg = service_control("up")
-        elif c == "3":
-            ok, msg = service_control("down")
-        elif c == "4":
-            if ask(f"{C_ERR}พิมพ์ yes เพื่อยืนยันการถอน{RESET}").lower() != "yes":
-                continue
-            ok, msg = service_uninstall()
-        else:
-            ui_err(f"ไม่มีเมนู '{c}'")
-            time.sleep(1)
-            continue
-        (ui_ok if ok else ui_err)(msg)
-        pause_enter()
-
 def menu_3_start_bot(cfg):
     if not acquire_instance_lock():
         ui_screen("เริ่มระบบเฝ้าจอ")
-        ui_err("มีบอทกำลังทำงานอยู่แล้ว (อาจรันเป็นบริการเบื้องหลังหรือในหน้าต่าง Termux อื่น)")
-        ui_info("ถ้าต้องการเปิดแบบเห็นหน้าจอ ให้หยุดบริการที่เมนู 7 ก่อน")
+        ui_err("มีบอทกำลังทำงานอยู่แล้ว (อาจเปิดอยู่ในหน้าต่าง Termux อื่น)")
+        ui_info("ปิดบอทตัวเดิมก่อน แล้วค่อยเปิดใหม่")
         time.sleep(4)
         return
     try:
@@ -2770,7 +2939,7 @@ def menu_3_start_bot(cfg):
 def _sigterm_handler(signum, frame):
     raise KeyboardInterrupt()
 
-def menu_8_storage():
+def menu_7_storage():
     ui_screen("ที่เก็บข้อมูล", "ตำแหน่งและชื่อไฟล์ที่ระบบสร้างไว้")
     names = STORAGE["names"]
     rows = [b_top(), b_row(kv("โฟลเดอร์", f"{C_OK if STORAGE['ok'] else C_WARN}{storage_location_text()}{RESET}")),
@@ -2846,6 +3015,7 @@ def _menu_3_start_bot_impl(cfg):
         "auto_paused": False, "auto_paused_at": 0.0, "rejoin_started": 0.0,
         "key_hits": 0, "key_active": False, "key_since": 0.0, "last_key_alert": 0.0,
         "key_msgs": [], "hang_count": 0, "cpu_last": None,
+        "phone_freeze_hits": 0, "phone_test_at": 0.0, "phone_alert_at": 0.0, "cap_fail": 0,
         "mode_discord": use_discord, "session_start": now,
     })
     reset_dash_state()
@@ -2933,10 +3103,11 @@ def _menu_3_start_bot_impl(cfg):
 
         screen_checked = False
         key_screen = False
-        if healthy and want_screen:
+        if want_screen:
             dialog, sig, key_screen = await asyncio.to_thread(inspect_screen)
             screen_checked = True
-            if dialog:
+            STATE["cap_fail"] = 0 if sig else STATE.get("cap_fail", 0) + 1
+            if healthy and dialog:
                 healthy, reason = False, "ตรวจพบกล่อง Disconnected บนหน้าจอ"
             else:
                 update_frozen_state(sig)
@@ -2946,6 +3117,10 @@ def _menu_3_start_bot_impl(cfg):
             key_seen = key_screen or key_panel_in_ui(probe.get("ui_xml", ""))
             await handle_key_panel(channel, key_seen, can_clear=screen_checked)
             touch_heartbeat()
+
+        # ตรวจว่าทั้งเครื่องค้างไหม (ก่อนตัดสินใจ Rejoin เพราะ Rejoin ช่วยอะไรไม่ได้ถ้าเครื่องค้าง)
+        if await check_phone_freeze(channel, cfg):
+            return
 
         now = time.time()
 
@@ -3269,9 +3444,9 @@ def main():
             elif choice == "6":
                 menu_6_reboot()
             elif choice == "7":
-                menu_7_service()
+                menu_7_storage()
             elif choice == "8":
-                menu_8_storage()
+                menu_8_phone_freeze(CFG)
             elif choice == "0":
                 sys.exit(0)
             elif choice:
