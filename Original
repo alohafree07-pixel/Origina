@@ -1479,15 +1479,23 @@ async def join_roblox_async(cfg):
         deep_link = f"roblox://placeId={place_id}"
 
     res = await aroot(
-        f"am start -a android.intent.action.VIEW -d {shlex.quote(deep_link)} {PACKAGE_NAME}"
+        f"am start -W -a android.intent.action.VIEW -d {shlex.quote(deep_link)} -p {shlex.quote(PACKAGE_NAME)}",
+        timeout=30,
     )
-    if not res or "Error:" in res or "Exception" in res or "unable to resolve" in res.lower():
-        log(f"❌ เปิดแอปไม่สำเร็จ: {res[:120] or 'ไม่มี output'}", RED)
+    low = (res or "").lower()
+    if (not res or "error:" in low or "exception" in low
+            or "unable to resolve" in low or "no activity found" in low):
+        log(f"❌ เปิด Roblox ไม่สำเร็จ: {(res or 'ไม่มี output')[:160]}", RED)
         return False
 
     wait = max(5, int(cfg.get("join_wait_seconds", 35)))
-    log(f"กำลังโหลดเข้าแมพ ({wait}s)...", GREEN)
+    log(f"กำลังรอ Roblox โหลดเข้าแมพ ({wait}s)...", GREEN)
     await asyncio.sleep(wait)
+    proc = await aroot(f"pidof {shlex.quote(PACKAGE_NAME)}", timeout=10)
+    if not proc:
+        log("❌ ไม่พบโปรเซส Roblox หลังรอโหลด — ตรวจสอบแอป/ลิงก์ VIP/Place ID", RED)
+        return False
+    log("✔ พบโปรเซส Roblox แล้ว", GREEN)
     return True
 
 _LOG_RX_273 = re.compile(r"\b(?:error\s*code\s*[:=]\s*(?:273|264)|disconnect[^\n]*\breason\s*[:=]\s*(?:273|264))\b", re.I)
@@ -1824,8 +1832,8 @@ def print_ui(cfg):
     L = [
         "\033[2J\033[H",
         b_top(),
-        b_row(f"{C_ACC}◆{RESET} {gradient('ROBLOX SMART BOT')}"),
-        b_row(f"{C_DIM}Termux · Root · Auto Rejoin{RESET}"),
+        b_row(f"{C_ACC}◆{RESET} {gradient('ROBLOX • GAMING CONTROL')}"),
+        b_row(f"{C_DIM}GAMING MODE  /  ROOT  /  AUTO REJOIN{RESET}"),
         b_sep("สถานะ"),
         b_row(kv("Place ID", place_v)),
         b_row(kv("โหมด", mode_v)),
@@ -1843,9 +1851,8 @@ def print_ui(cfg):
         _menu_item("4", "ตั้งเวลา Auto Clear RAM"),
         _menu_item("5", "อ่าน Log (เข้ารหัส)"),
         _menu_item("6", "รีสตาร์ตมือถือ", C_ERR),
-        _menu_item("7", "บริการเบื้องหลัง (Auto-restart)"),
-        _menu_item("8", "ที่เก็บข้อมูล (ตำแหน่ง/ชื่อไฟล์)"),
-        _menu_item("9", "ตรวจเครื่องค้าง (ภาพค้างทั้งเครื่อง)"),
+        _menu_item("7", "ที่เก็บข้อมูล (ตำแหน่ง/ชื่อไฟล์)"),
+        _menu_item("8", "ตรวจเครื่องค้าง (ภาพค้างทั้งเครื่อง)"),
         _menu_item("0", "ออกจากโปรแกรม", C_DIM),
         b_bot(),
         "",
@@ -2598,12 +2605,19 @@ class HistoryView(discord.ui.View):
         self.btn_older.disabled = self.i >= len(self.pages) - 1
 
     def render(self):
-        parts = [f"📜 **ประวัติการทำงาน** — {self.total} รายการ • หน้า {self.i + 1}/{len(self.pages)}"]
-        if self.i == 0:
+        parts = [f"📜 **ประวัติการทำงาน** — {self.total} รายการ • หน้า {self.i + 1}/{max(1, len(self.pages))}"]
+        if self.i == 0 and self.summary:
             parts.append(self.summary)
         parts.append("─────────────────────")
-        parts.extend(self.pages[self.i])
-        return "\n".join(parts)[:1900]
+        if not self.pages:
+            parts.append("ยังไม่มีรายการให้แสดง")
+        else:
+            parts.extend(self.pages[self.i])
+        rendered = "\n".join(parts)
+        # Discord จำกัดข้อความ 2,000 UTF-16 units; ตัดท้ายอย่างปลอดภัยหากข้อมูลยาวผิดปกติ
+        while _u16(rendered) > 1900:
+            rendered = rendered[:-1]
+        return rendered
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if is_authorized(interaction.user.id):
@@ -2848,6 +2862,8 @@ class ControlView(discord.ui.View):
                 return await interaction.response.send_message(
                     "📜 ยังไม่มีประวัติการทำงาน", ephemeral=True, delete_after=MSG_TTL)
             pages, summary = build_history_pages()
+            if not pages:
+                pages = [["ยังไม่มีรายการให้แสดง"]]
             view = HistoryView(pages, summary, len(REJOIN_HISTORY))
             await interaction.response.send_message(
                 view.render(), view=view, ephemeral=True,
@@ -3028,47 +3044,11 @@ def service_uninstall():
     shutil.rmtree(service_dir(), ignore_errors=True)
     return True, "ถอนการติดตั้งบริการแล้ว"
 
-def menu_7_service():
-    while True:
-        st = service_state()
-        ui_screen("บริการเบื้องหลัง", "เปิดบอทใหม่เองเมื่อโปรแกรมพัง (termux-services)")
-        _out(
-            b_top(),
-            b_row(kv("สถานะ", service_state_text(st))),
-            b_sep("เมนู"),
-            _menu_item("1", "ติดตั้ง / เปิดใช้งาน", C_OK),
-            _menu_item("2", "เริ่มบริการ"),
-            _menu_item("3", "หยุดบริการ"),
-            _menu_item("4", "ถอนการติดตั้ง", C_ERR),
-            _menu_item("0", "กลับ", C_DIM),
-            b_bot(),
-            "",
-        )
-        c = ask("เลือก", " [0-4]")
-        if c in ("", "0"):
-            return
-        if c == "1":
-            ok, msg = service_install()
-        elif c == "2":
-            ok, msg = service_control("up")
-        elif c == "3":
-            ok, msg = service_control("down")
-        elif c == "4":
-            if ask(f"{C_ERR}พิมพ์ yes เพื่อยืนยันการถอน{RESET}").lower() != "yes":
-                continue
-            ok, msg = service_uninstall()
-        else:
-            ui_err(f"ไม่มีเมนู '{c}'")
-            time.sleep(1)
-            continue
-        (ui_ok if ok else ui_err)(msg)
-        pause_enter()
-
 def menu_3_start_bot(cfg):
     if not acquire_instance_lock():
         ui_screen("เริ่มระบบเฝ้าจอ")
         ui_err("มีบอทกำลังทำงานอยู่แล้ว (อาจรันเป็นบริการเบื้องหลังหรือในหน้าต่าง Termux อื่น)")
-        ui_info("ถ้าต้องการเปิดแบบเห็นหน้าจอ ให้หยุดบริการที่เมนู 7 ก่อน")
+        ui_info("หากมีโปรเซสเดิม ให้ปิดโปรเซสนั้นก่อนเริ่มใหม่")
         time.sleep(4)
         return
     try:
@@ -3570,7 +3550,7 @@ def main():
     try:
         while True:
             print_ui(CFG)
-            choice = ask("เลือกเมนู", " [0-9]")
+            choice = ask("เลือกเมนู", " [0-8]")
             if choice == "1":
                 menu_1_set_map(CFG)
             elif choice == "2":
@@ -3584,10 +3564,8 @@ def main():
             elif choice == "6":
                 menu_6_reboot()
             elif choice == "7":
-                menu_7_service()
-            elif choice == "8":
                 menu_8_storage()
-            elif choice == "9":
+            elif choice == "8":
                 menu_9_phone_freeze(CFG)
             elif choice == "0":
                 sys.exit(0)
