@@ -873,6 +873,7 @@ def print_bot_dashboard():
                            f"{C_DIM}· {fmt_ago(STATE.get('last_successful_rejoin', 0.0))}{RESET}")),
         b_row(kv("บังคับรีจอย", _format_auto_rejoin_text())),
         b_row(kv("โหมด", mode_v)),
+        b_row(kv("Auto Freeze Check", f"{C_OK}อัตโนมัติ + Discord{RESET}")),
         b_sep("ตรวจสอบ"),
         b_row(kv("จอนิ่ง", bar(frozen, frozen_need))),
         b_row(kv("CPU นิ่ง", bar(hang, hang_need) if hang_need > 0 else f"{C_DIM}ปิดใช้งาน{RESET}")),
@@ -1833,7 +1834,7 @@ def print_ui(cfg):
         "\033[2J\033[H",
         b_top(),
         b_row(f"{C_ACC}◆{RESET} {gradient('ROBLOX • GAMING CONTROL')}"),
-        b_row(f"{C_DIM}GAMING MODE  /  ROOT  /  AUTO REJOIN{RESET}"),
+        b_row(f"{C_DIM}CYBER ARENA  /  AUTO REJOIN  /  LIVE MONITOR{RESET}"),
         b_sep("สถานะ"),
         b_row(kv("Place ID", place_v)),
         b_row(kv("โหมด", mode_v)),
@@ -1842,17 +1843,11 @@ def print_ui(cfg):
     ] + ([b_row(kv("ขาด", f"{C_WARN}{', '.join(missing)}{RESET}"))] if (not dc and len(missing) < 3) else []) + [
         b_row(kv("Auto RAM", f"{C_VAL}{cfg.get('clear_ram_hours', 1)}{RESET} ชม./รอบ")),
         b_row(kv("แจ้ง Key", key_v)),
-        b_row(kv("บริการ", svc_v)),
-        b_row(kv("ข้อมูล", f"{C_OK if STORAGE['ok'] else C_WARN}{short_path(storage_location_text(), max(8, inner - 12))}{RESET}")),
         b_sep("เมนู"),
         _menu_item("1", "ตั้งค่าแมพ (Place ID / VIP)"),
         _menu_item("2", "ตั้งค่า Discord Bot"),
         _menu_item("3", "เริ่มเฝ้าจอ & Auto Rejoin", C_OK),
         _menu_item("4", "ตั้งเวลา Auto Clear RAM"),
-        _menu_item("5", "อ่าน Log (เข้ารหัส)"),
-        _menu_item("6", "รีสตาร์ตมือถือ", C_ERR),
-        _menu_item("7", "ที่เก็บข้อมูล (ตำแหน่ง/ชื่อไฟล์)"),
-        _menu_item("8", "ตรวจเครื่องค้าง (ภาพค้างทั้งเครื่อง)"),
         _menu_item("0", "ออกจากโปรแกรม", C_DIM),
         b_bot(),
         "",
@@ -2890,6 +2885,26 @@ class ControlView(discord.ui.View):
         add_history("History Cleared", f"โดย {interaction.user.name} ({count} รายการ)")
         await interaction.response.send_message(f"🗑️ ล้างประวัติ {count} รายการแล้ว", delete_after=MSG_TTL)
 
+    @discord.ui.button(label="🧊 ตรวจเครื่องค้าง", style=discord.ButtonStyle.primary, row=4, custom_id="btn_phone_check")
+    async def btn_phone_check(self, interaction, button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            ok, detail = await _phone_test_async()
+            touch_heartbeat()
+            if ok is True:
+                result = f"✅ เครื่องตอบสนองปกติ\nรายละเอียด: {str(detail)[:900]}"
+                add_history("Phone Freeze Check", f"โดย {interaction.user.name}: ปกติ — {detail}")
+            elif ok is False:
+                result = f"⚠️ การทดสอบพบว่าเครื่องอาจไม่ตอบสนอง\nรายละเอียด: {str(detail)[:900]}"
+                add_history("Phone Freeze Check", f"โดย {interaction.user.name}: ผิดปกติ — {detail}")
+            else:
+                result = f"❔ ตรวจสอบไม่สำเร็จ/สรุปไม่ได้\nรายละเอียด: {str(detail)[:900]}"
+                add_history("Phone Freeze Check", f"โดย {interaction.user.name}: สรุปไม่ได้ — {detail}")
+            await interaction.followup.send(result, ephemeral=True)
+        except Exception as e:
+            logger.error("Discord phone check error:\n%s", traceback.format_exc())
+            await interaction.followup.send(f"❌ ตรวจสอบล้มเหลว: `{type(e).__name__}`", ephemeral=True)
+
     @discord.ui.button(label="🔌 Reboot Phone", style=discord.ButtonStyle.danger, row=4, custom_id="btn_reboot")
     async def btn_reboot(self, interaction, button):
         await interaction.response.send_message(
@@ -3550,7 +3565,7 @@ def main():
     try:
         while True:
             print_ui(CFG)
-            choice = ask("เลือกเมนู", " [0-8]")
+            choice = ask("เลือกเมนู", " [0-4]")
             if choice == "1":
                 menu_1_set_map(CFG)
             elif choice == "2":
@@ -3559,14 +3574,6 @@ def main():
                 menu_3_start_bot(CFG)
             elif choice == "4":
                 menu_4_ram(CFG)
-            elif choice == "5":
-                menu_5_log()
-            elif choice == "6":
-                menu_6_reboot()
-            elif choice == "7":
-                menu_8_storage()
-            elif choice == "8":
-                menu_9_phone_freeze(CFG)
             elif choice == "0":
                 sys.exit(0)
             elif choice:
