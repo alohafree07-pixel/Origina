@@ -18,9 +18,7 @@ import tempfile
 import traceback
 import unicodedata
 import signal
-import hmac
 import secrets
-import threading
 import fcntl
 from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
@@ -69,14 +67,11 @@ def _fallback_dir():
 
 ROLES = ("config", "log", "hist", "dash")
 PLAIN_NAMES = {"config": "config.json", "log": "bot.log", "hist": "rejoin_history.json", "dash": "dash.json"}
-ORIG_NAMES = {"config": "original_config.json", "log": "original_bot.log",
-              "hist": "rejoin_history.json", "dash": "original_dash.json"}
 REGISTRY_FILE = os.path.join(os.path.expanduser("~"), ".rb_loc")
 LOCK_FILE = os.path.join(os.path.expanduser("~"), ".rb_lock")
 STORAGE = {"ok": False, "pending": False, "root": "", "folder": "", "names": dict(PLAIN_NAMES)}
 DATA_DIR = ""
 CONFIG_FILE = LOG_FILE = HISTORY_FILE = DASH_FILE = ""
-MIGRATED_FILES = []
 
 def _rand_name(n):
     first = secrets.choice("abcdefghijklmnopqrstuvwxyz")
@@ -129,51 +124,8 @@ def _save_registry(reg):
     except OSError:
         pass
 
-def _legacy_sources(exclude):
-    home = os.path.expanduser("~")
-    ex = os.path.abspath(exclude)
-    out = []
-    for d in (os.path.join(_script_dir(), APP_DIR_NAME), os.path.join(home, APP_DIR_NAME),
-              os.path.join(os.getcwd(), APP_DIR_NAME)):
-        if os.path.isdir(d) and os.path.abspath(d) != ex and all(x[0] != d for x in out):
-            out.append((d, PLAIN_NAMES))
-    for d in dict.fromkeys((_script_dir(), os.getcwd())):
-        if os.path.isdir(d) and os.path.abspath(d) != ex:
-            out.append((d, ORIG_NAMES))
-    return out
-
-def _migrate_into(dst_dir, names):
-    moved = []
-    for role in ROLES:
-        dst = os.path.join(dst_dir, names[role])
-        if os.path.exists(dst):
-            continue
-        for src_dir, src_names in _legacy_sources(dst_dir):
-            src = os.path.join(src_dir, src_names[role])
-            if not os.path.isfile(src):
-                continue
-            try:
-                shutil.move(src, dst)
-            except OSError:
-                continue
-            moved.append(src_names[role])
-            for suf in (".1", ".2"):
-                if os.path.isfile(src + suf) and not os.path.exists(dst + suf):
-                    try:
-                        shutil.move(src + suf, dst + suf)
-                    except OSError:
-                        pass
-            break
-    return moved
-
-def _remove_if_empty(d):
-    try:
-        os.rmdir(d)
-    except OSError:
-        pass
-
 def init_storage():
-    global DATA_DIR, CONFIG_FILE, LOG_FILE, HISTORY_FILE, DASH_FILE, MIGRATED_FILES
+    global DATA_DIR, CONFIG_FILE, LOG_FILE, HISTORY_FILE, DASH_FILE
     STORAGE.update(ok=False, pending=False, root="", folder="", names=dict(PLAIN_NAMES))
     target = None
     names = dict(PLAIN_NAMES)
@@ -220,11 +172,6 @@ def init_storage():
     LOG_FILE = os.path.join(DATA_DIR, names["log"])
     HISTORY_FILE = os.path.join(DATA_DIR, names["hist"])
     DASH_FILE = os.path.join(DATA_DIR, names["dash"])
-    MIGRATED_FILES = _migrate_into(DATA_DIR, names)
-    if STORAGE["ok"]:
-        for d, _ in _legacy_sources(DATA_DIR):
-            if os.path.basename(d) == APP_DIR_NAME:
-                _remove_if_empty(d)
 
 def storage_location_text():
     if STORAGE["ok"]:
@@ -365,130 +312,9 @@ REASON_LOBBY = "เด้งออกกลับมาหน้าเมนู�
 REASON_HANG = "Roblox ค้าง (โปรเซสแทบไม่ทำงาน)"
 HANG_CPU_RATE = 1.0
 
-SEAL_MAGIC = b"RBE1"
-_APP_PEPPER = b"rbbot|seal|v1|9f3c1d7ab25e48f0"
-_KEY_CACHE = {}
-_KEY_LOCK = threading.Lock()
-_D_RETRY_AT = [0.0]
-SECURE_WARNINGS = []
-
-class SealError(Exception):
-    pass
-
-def _device_fingerprint():
-    try:
-        _, out, _ = _su_exec(
-            "settings get secure android_id; getprop ro.serialno; getprop ro.boot.serialno; "
-            "getprop ro.product.brand; getprop ro.product.model; getprop ro.product.device", 10)
-        lines = [ln.strip() for ln in out.decode("utf-8", errors="replace").splitlines()]
-    except Exception:
-        return None
-    if not lines or not re.fullmatch(r"[0-9a-fA-F]{8,}", lines[0]):
-        return None
-    return "\n".join(lines)
-
-def _master_key(mode):
-    with _KEY_LOCK:
-        if mode in _KEY_CACHE:
-            return _KEY_CACHE[mode]
-        if mode == b"D":
-            if time.time() < _D_RETRY_AT[0]:
-                return None
-            fp = _device_fingerprint()
-            if fp is None:
-                _D_RETRY_AT[0] = time.time() + 60
-                return None
-            secret = fp.encode("utf-8")
-        elif mode == b"F":
-            secret = f"{os.getuid()}|{os.path.expanduser('~')}".encode("utf-8")
-        else:
-            return None
-        key = hashlib.pbkdf2_hmac("sha256", secret, _APP_PEPPER, 60000, 32)
-        _KEY_CACHE[mode] = key
-        return key
-
-def seal_mode_now():
-    return b"D" if _master_key(b"D") else b"F"
-
-def _subkeys(master):
-    return (hmac.new(master, b"enc", hashlib.sha256).digest(),
-            hmac.new(master, b"mac", hashlib.sha256).digest())
-
-def _xor(data, ks):
-    return (int.from_bytes(data, "big") ^ int.from_bytes(ks, "big")).to_bytes(len(data), "big")
-
-def seal(data):
-    mode = seal_mode_now()
-    enc_key, mac_key = _subkeys(_master_key(mode))
-    nonce = os.urandom(16)
-    ct = _xor(data, hashlib.shake_256(enc_key + nonce).digest(len(data)))
-    body = SEAL_MAGIC + mode + nonce + ct
-    return body + hmac.new(mac_key, body, hashlib.sha256).digest()
-
-def unseal(blob):
-    if len(blob) < 4 + 1 + 16 + 32 or not blob.startswith(SEAL_MAGIC):
-        raise SealError("รูปแบบไฟล์ไม่ถูกต้อง")
-    mode = blob[4:5]
-    master = _master_key(mode)
-    if master is None:
-        raise SealError("ต้องใช้ root เพื่ออ่านรหัสเครื่องก่อนถอดรหัส")
-    enc_key, mac_key = _subkeys(master)
-    body, tag = blob[:-32], blob[-32:]
-    if not hmac.compare_digest(tag, hmac.new(mac_key, body, hashlib.sha256).digest()):
-        raise SealError("ถอดรหัสไม่ได้ (คนละเครื่อง หรือไฟล์ถูกแก้ไข)")
-    nonce, ct = body[5:21], body[21:]
-    return _xor(ct, hashlib.shake_256(enc_key + nonce).digest(len(ct)))
-
-def is_sealed_file(path):
-    try:
-        with open(path, "rb") as f:
-            return f.read(4) == SEAL_MAGIC
-    except OSError:
-        return False
-
-def _quarantine(path, reason):
-    dst = f"{path}.unreadable-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-    try:
-        os.replace(path, dst)
-        SECURE_WARNINGS.append(f"{os.path.basename(path)}: {reason} → เก็บไว้ที่ {os.path.basename(dst)}")
-    except OSError:
-        SECURE_WARNINGS.append(f"{os.path.basename(path)}: {reason}")
-
-def read_secure_json(path):
-    with open(path, "rb") as f:
-        raw = f.read()
-    if raw.startswith(SEAL_MAGIC):
-        try:
-            raw = unseal(raw)
-        except SealError as e:
-            _quarantine(path, str(e))
-            raise
-    return json.loads(raw.decode("utf-8"))
-
-def seal_plain_files():
-    for p in (CONFIG_FILE, HISTORY_FILE, DASH_FILE):
-        try:
-            if os.path.isfile(p) and not is_sealed_file(p):
-                atomic_write_json(p, read_secure_json(p))
-        except Exception as e:
-            logger.warning(f"เข้ารหัสไฟล์ {os.path.basename(p)} ไม่สำเร็จ: {e!r}")
-
-class SealedFormatter(logging.Formatter):
-    def format(self, record):
-        try:
-            text = super().format(record)
-            return base64.b64encode(seal(text.encode("utf-8"))).decode("ascii")
-        except Exception:
-            return "[log-seal-error]"
-
-def decode_log_line(line):
-    line = line.strip()
-    if not line:
-        return ""
-    try:
-        return unseal(base64.b64decode(line, validate=True)).decode("utf-8", errors="replace")
-    except Exception:
-        return line
+def read_json(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
 
 def style_log_line(line):
     ts, msg = (line[:23], line[23:]) if len(line) > 23 and line[4:5] == "-" else ("", line)
@@ -515,9 +341,9 @@ def show_log(n=40):
         print(f"\033[38;5;221mยังไม่มีไฟล์ log{RESET}")
         return
     for ln in lines:
-        out = decode_log_line(ln)
-        if out:
-            print(style_log_line(out))
+        ln = ln.strip()
+        if ln:
+            print(style_log_line(ln))
 
 logger = logging.getLogger("rbbot")
 logger.setLevel(logging.INFO)
@@ -531,7 +357,7 @@ def setup_log_handler():
             pass
     try:
         fh = RotatingFileHandler(LOG_FILE, maxBytes=512 * 1024, backupCount=2, encoding="utf-8")
-        fh.setFormatter(SealedFormatter("%(asctime)s %(message)s"))
+        fh.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
         logger.addHandler(fh)
         try:
             os.chmod(LOG_FILE, 0o600)
@@ -595,7 +421,7 @@ def is_authorized(user_id):
 
 def atomic_write_json(path, data, **dump_kwargs):
     directory = os.path.dirname(os.path.abspath(path)) or "."
-    payload = seal(json.dumps(data, ensure_ascii=False, **dump_kwargs).encode("utf-8"))
+    payload = json.dumps(data, ensure_ascii=False, **dump_kwargs).encode("utf-8")
     fd, tmp = tempfile.mkstemp(prefix=".tmp_", dir=directory)
     try:
         with os.fdopen(fd, "wb") as f:
@@ -611,7 +437,7 @@ def atomic_write_json(path, data, **dump_kwargs):
 def load_history():
     try:
         if os.path.exists(HISTORY_FILE):
-            data = read_secure_json(HISTORY_FILE)
+            data = read_json(HISTORY_FILE)
             if isinstance(data, list):
                 REJOIN_HISTORY.clear()
                 REJOIN_HISTORY.extend(x for x in data[-MAX_HISTORY_RECORDS:] if isinstance(x, dict))
@@ -981,7 +807,7 @@ def load_config():
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     if os.path.exists(CONFIG_FILE):
         try:
-            data = read_secure_json(CONFIG_FILE)
+            data = read_json(CONFIG_FILE)
             if isinstance(data, dict):
                 cfg.update({k: v for k, v in data.items() if k in DEFAULT_CONFIG})
         except Exception as e:
@@ -1965,7 +1791,7 @@ def menu_2_set_bot(cfg):
     pause_enter()
 
 def menu_5_log():
-    ui_screen("Log ล่าสุด", "ถอดรหัสให้เฉพาะเครื่องนี้")
+    ui_screen("Log ล่าสุด")
     show_log(40)
     pause_enter()
 
@@ -2049,7 +1875,7 @@ def reset_dash_state():
 
 def _load_dash_id():
     try:
-        return int(read_secure_json(DASH_FILE).get("message_id", 0)) or None
+        return int(read_json(DASH_FILE).get("message_id", 0)) or None
     except Exception:
         return None
 
@@ -3538,29 +3364,19 @@ def _menu_3_start_bot_impl(cfg):
     time.sleep(1)
 
 def wait_device_ready(timeout=180):
-    ui_info(f"รอ root และรหัสเครื่องพร้อม (สูงสุด {timeout} วินาที)...")
+    ui_info(f"รอ root พร้อมใช้งาน (สูงสุด {timeout} วินาที)...")
     end = time.time() + timeout
     while time.time() < end:
         if run_root_text("id -u", timeout=10) == "0":
-            _D_RETRY_AT[0] = 0.0
-            if _master_key(b"D"):
-                if STORAGE["pending"]:
-                    init_storage()
-                    setup_log_handler()
-                if not STORAGE["pending"]:
-                    return True
+            if STORAGE["pending"]:
+                init_storage()
+                setup_log_handler()
+            if not STORAGE["pending"]:
+                return True
         time.sleep(5)
     if STORAGE["pending"]:
         ui_err("เข้าถึงโฟลเดอร์ข้อมูลใน Download ไม่ได้ จึงไม่เปิดบอท (ไม่แตะไฟล์ใด ๆ)")
         return False
-    for p in (CONFIG_FILE, HISTORY_FILE, DASH_FILE):
-        try:
-            with open(p, "rb") as f:
-                if f.read(5) == SEAL_MAGIC + b"D":
-                    ui_err("root ยังไม่พร้อม และไฟล์ตั้งค่าผูกกับเครื่อง จึงไม่เปิดบอท (ไม่แตะไฟล์ใด ๆ)")
-                    return False
-        except OSError:
-            pass
     return True
 
 def run_autostart():
@@ -3595,35 +3411,10 @@ def main():
         time.sleep(2.5)
     elif not STORAGE["ok"]:
         ui_warn("ไม่มีสิทธิ์เขียนโฟลเดอร์ Download — ใช้โฟลเดอร์ในเครื่องแทน "
-                "(รัน termux-setup-storage แล้วเปิดใหม่ ไฟล์จะย้ายให้เอง)")
+                "(รัน termux-setup-storage แล้วเปิดใหม่)")
         time.sleep(2.5)
-    ui_info("กำลังเตรียมระบบเข้ารหัสไฟล์ข้อมูล...")
-    if seal_mode_now() == b"F":
-        ui_warn("อ่านรหัสเครื่องผ่าน root ไม่ได้ ใช้โหมดสำรอง (ผูกกับ Termux เท่านั้น) — "
-                "เปิดโปรแกรมใหม่เมื่อ root พร้อม ไฟล์จะอัปเกรดเป็นโหมดผูกเครื่องอัตโนมัติ")
-        time.sleep(1.5)
-    if MIGRATED_FILES:
-        logger.info(f"ย้ายไฟล์เวอร์ชันเก่าเข้า {DATA_DIR}: {', '.join(MIGRATED_FILES)}")
-        ui_ok(f"ย้ายไฟล์ตั้งค่าเดิมเข้าโฟลเดอร์ {DATA_DIR} แล้ว: {', '.join(MIGRATED_FILES)}")
-        time.sleep(1.5)
     CFG.update(load_config())
     load_history()
-    if MIGRATED_FILES and STORAGE["ok"]:
-        add_history("Storage Moved", f"ย้ายไฟล์ข้อมูลไปที่ {storage_location_text()}")
-    seal_plain_files()
-    if seal_mode_now() == b"D":
-        for p in (CONFIG_FILE, HISTORY_FILE, DASH_FILE):
-            try:
-                with open(p, "rb") as f:
-                    if f.read(5) == SEAL_MAGIC + b"F":
-                        atomic_write_json(p, read_secure_json(p))
-            except Exception:
-                pass
-    if SECURE_WARNINGS:
-        for w in SECURE_WARNINGS:
-            ui_err(f"🔒 {w}")
-        ui_warn("ไฟล์เดิมไม่ถูกลบ — ถ้าเป็นแค่ root ไม่ตอบสนองชั่วคราว ให้เปลี่ยนชื่อกลับแล้วเปิดใหม่")
-        time.sleep(4)
     if autostart:
         run_autostart()
         return
