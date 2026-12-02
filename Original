@@ -667,14 +667,15 @@ def trim_visible(text, max_vis=26):
         out.append(ch)
     return "".join(out)
 
-C_BD = "\033[38;5;38m"
-C_DIM = "\033[38;5;244m"
-C_LBL = "\033[38;5;109m"
+C_BD = "\033[38;5;61m"      # เส้นกรอบ (indigo)
+C_DIM = "\033[38;5;245m"
+C_LBL = "\033[38;5;146m"
 C_VAL = "\033[1;97m"
-C_OK = "\033[38;5;84m"
-C_WARN = "\033[38;5;221m"
-C_ERR = "\033[38;5;203m"
-C_ACC = "\033[1;38;5;51m"
+C_OK = "\033[38;5;78m"      # mint
+C_WARN = "\033[38;5;215m"   # amber
+C_ERR = "\033[38;5;204m"    # rose
+C_ACC = "\033[1;38;5;141m"  # violet
+C_TXT = "\033[38;5;252m"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 RECENT_LOGS = deque(maxlen=60)
@@ -755,22 +756,39 @@ def dot(kind="ok"):
     c = {"ok": C_OK, "warn": C_WARN, "err": C_ERR}.get(kind, C_DIM)
     return f"{c}●{RESET}"
 
-def bar(val, need, width=10):
+def bar(val, need, width=12):
     need = max(1, int(need))
     val = max(0, int(val))
     ratio = min(1.0, val / need)
     filled = int(round(ratio * width))
     color = C_OK if ratio < 0.5 else (C_WARN if ratio < 0.85 else C_ERR)
-    return (f"{color}{'█' * filled}{C_DIM}{'░' * (width - filled)}{RESET} "
+    return (f"{color}{'━' * filled}{C_BD}{'─' * (width - filled)}{RESET} "
             f"{C_DIM}{min(val, need)}/{need}{RESET}")
 
-def gradient(text, colors=(51, 45, 39, 33, 27)):
+def gradient(text, colors=(213, 177, 141, 105, 69)):
     n = max(1, len(text))
     out = []
     for i, ch in enumerate(text):
         c = colors[min(len(colors) - 1, i * len(colors) // n)]
         out.append(f"\033[1;38;5;{c}m{ch}")
     return "".join(out) + RESET
+
+def badge(text, bg=78, fg=16):
+    return f"\033[1;38;5;{fg};48;5;{bg}m {text} {RESET}"
+
+_PILL_BG = {C_OK: 78, C_WARN: 215, C_ERR: 204}
+_PILL_TXT = {C_OK: "ปกติ", C_WARN: "เฝ้าระวัง", C_ERR: "ผิดปกติ"}
+
+def _log_row(hms, c, msg):
+    if c == GREEN:
+        ic, mark, body = C_OK, "✔", C_TXT
+    elif c == RED:
+        ic, mark, body = C_ERR, "✘", C_ERR
+    elif c in (YELLOW, ORANGE):
+        ic, mark, body = C_WARN, "▲", C_WARN
+    else:
+        ic, mark, body = C_ACC, "•", C_TXT
+    return f"{C_DIM}{hms}{RESET} {ic}{mark}{RESET} {body}{msg}{RESET}"
 
 def fmt_dur(sec):
     sec = max(0, int(sec))
@@ -832,7 +850,7 @@ def print_bot_dashboard():
     col, status = _dash_status()
 
     left = f"{C_ACC}◆{RESET} {gradient('ROBLOX AUTO BOT')}"
-    right = f"{C_DIM}รัน {up}{RESET}"
+    right = f"{C_DIM}⏱ {up}{RESET}"
     gap = max(2, inner - vlen(left) - vlen(right))
 
     frozen_need = max(3, int(CFG.get("frozen_screen_checks", 6)))
@@ -860,36 +878,38 @@ def print_bot_dashboard():
               else f"{C_WARN}Local {C_DIM}(ไม่ใช้ Discord){RESET}")
     place_v = trim_visible(CFG.get("place_id") or "-", 18)
 
-    n_log = max(3, min(10, rows - 17))
+    n_log = max(3, min(8, rows - 19))
     recent = list(RECENT_LOGS)[-n_log:]
+
+    pill = badge(_PILL_TXT.get(col, "ปกติ"), _PILL_BG.get(col, 78))
 
     L = [
         b_top(),
         b_row(left + " " * gap + right),
         b_sep(),
-        b_row(f"{col}●{RESET} {C_VAL}{status}{RESET}"),
+        b_row(f"{pill} {C_VAL}{status}{RESET}"),
+        b_sep("ภาพรวม"),
         b_row(kv("แมพ", f"{C_VAL}{place_v}{RESET}")),
         b_row(kv("Rejoin", f"{C_VAL}{STATE.get('rejoin_total', 0)}{RESET} ครั้ง "
                            f"{C_DIM}· {fmt_ago(STATE.get('last_successful_rejoin', 0.0))}{RESET}")),
-        b_row(kv("บังคับรีจอย", _format_auto_rejoin_text())),
+        b_row(kv("รีจอยถัดไป", _format_auto_rejoin_text())),
         b_row(kv("โหมด", mode_v)),
-        b_row(kv("Auto Freeze Check", f"{C_OK}อัตโนมัติ + Discord{RESET}")),
-        b_sep("ตรวจสอบ"),
+        b_sep("ตรวจสอบอัตโนมัติ"),
         b_row(kv("จอนิ่ง", bar(frozen, frozen_need))),
         b_row(kv("CPU นิ่ง", bar(hang, hang_need) if hang_need > 0 else f"{C_DIM}ปิดใช้งาน{RESET}")),
         b_row(kv("เครื่องค้าง", pf_v)),
-        b_row(f"{net_dot} เน็ต   {dc_dot} {dc_txt}   {key_dot} Key"),
+        b_row(f"{net_dot} เน็ต    {dc_dot} {dc_txt}    {key_dot} Key"),
         b_sep("กิจกรรมล่าสุด"),
     ]
     if recent:
         for hms, c, msg in recent:
-            L.append(b_row(f"{C_DIM}{hms}{RESET} {c}{msg}{RESET}"))
+            L.append(b_row(_log_row(hms, c, msg)))
     else:
         L.append(b_row(f"{C_DIM}(รอเหตุการณ์...){RESET}"))
     for _ in range(n_log - max(1, len(recent))):
         L.append(b_row(""))
     L.append(b_bot())
-    L.append(f"  {C_DIM}Ctrl+C = หยุดบอทและกลับเมนูหลัก{RESET}")
+    L.append(f"  {C_DIM}Ctrl+C{RESET} {C_LBL}หยุดบอทและกลับเมนูหลัก{RESET}")
 
     head = "\033[2J\033[H" if _DASH_FIRST[0] else "\033[H"
     _DASH_FIRST[0] = False
@@ -1399,6 +1419,13 @@ def _txt_bar(pct, width=8):
     filled = int(round(pct / 100 * width))
     return "▰" * filled + "▱" * (width - filled)
 
+def _rel_ts(ts):
+    try:
+        ts = int(ts)
+    except (TypeError, ValueError):
+        return None
+    return f"<t:{ts}:R>" if ts > 0 else None
+
 def get_discord_embed(dev_name, is_paused, info=None):
     info = info or {}
     cpu_usage = 0
@@ -1437,25 +1464,40 @@ def get_discord_embed(dev_name, is_paused, info=None):
 
     if (STATE.get("bot_unresponsive") or STATE.get("net_dropped")
             or STATE.get("probe_fail", 0) >= PROBE_FAIL_ALERT):
-        color = 0xe74c3c
+        color = 0xED4245
     elif is_paused or STATE.get("key_active"):
-        color = 0xf1c40f
+        color = 0xFEE75C
     else:
-        color = 0x2ecc71
+        color = 0x57F287
 
-    embed = discord.Embed(title="🎮 Roblox Smart Bot", color=color)
-    embed.add_field(name="🗺️ Place ID", value=f"`{info.get('place', '-') or '-'}`", inline=True)
-    embed.add_field(name="🔁 Rejoin", value=f"`{info.get('rejoin', 0)}` ครั้ง", inline=True)
-    embed.add_field(name="🕒 ล่าสุด", value=f"`{info.get('last', '-')}`", inline=True)
-    embed.add_field(name="⏳ บังคับรีจอยอัตโนมัติ", value=f"`{info.get('auto', '-')}`", inline=False)
+    embed = discord.Embed(color=color, timestamp=discord.utils.utcnow())
+    embed.set_author(name=f"ROBLOX AUTO BOT  •  {dev_name}")
+
+    status = info.get("status") or get_status_text()
+    desc = f"### {status}"
+    if is_paused:
+        desc += "  `PAUSED`"
+    note = info.get("note")
+    if note:
+        desc += "\n> " + str(note).replace("\n", "\n> ")
+    embed.description = desc[:4000]
+
+    last_v = _rel_ts(info.get("last_ts")) or "`ยังไม่เคย`"
+    next_v = _rel_ts(info.get("next_ts")) or f"`{info.get('auto', '-') or '-'}`"
+    embed.add_field(name="🗺️ แมพ", value=f"`{info.get('place', '-') or '-'}`", inline=True)
+    embed.add_field(name="🔁 Rejoin", value=f"**{info.get('rejoin', 0)}** ครั้ง", inline=True)
+    embed.add_field(name="🕒 ล่าสุด", value=last_v, inline=True)
+    embed.add_field(name="⏳ รีจอยถัดไป", value=next_v, inline=True)
+    embed.add_field(name="📱 อุปกรณ์", value=f"`{dev_name}`", inline=True)
+    embed.add_field(name="🔋 เครื่องเปิดมา", value=f"`{uptime_hrs}` ชม.", inline=True)
+
+    res = (f"CPU  {_txt_bar(cpu_usage, 12)}  {float(cpu_usage):5.1f}%\n"
+           f"RAM  {_txt_bar(mem_usage_pct, 12)}  {float(mem_usage_pct):5.1f}%   ว่าง {float(mem_avail_pct):.1f}%")
+    embed.add_field(name="📊 ทรัพยากรเครื่อง", value=f"```\n{res}\n```", inline=False)
+
     if info.get("data"):
         embed.add_field(name="📁 ที่เก็บข้อมูล", value=str(info["data"])[:1000], inline=False)
-    embed.add_field(name="📱 อุปกรณ์", value=f"`{dev_name}`", inline=True)
-    embed.add_field(name="⚙️ CPU", value=f"{_txt_bar(cpu_usage)}\n`{cpu_usage}%`", inline=True)
-    embed.add_field(name="💾 RAM",
-                    value=f"{_txt_bar(mem_usage_pct)}\n`{mem_usage_pct}%` • ว่าง `{mem_avail_pct}%`",
-                    inline=True)
-    embed.set_footer(text=f"Total {mem_total_gb} GB • เครื่องเปิดมา {uptime_hrs} ชม.")
+    embed.set_footer(text=f"RAM รวม {mem_total_gb} GB")
     return embed
 
 async def join_roblox_async(cfg):
@@ -1782,13 +1824,13 @@ def ui_ok(msg):
     _out(f"  {C_OK}✔{RESET} {msg}")
 
 def ui_warn(msg):
-    _out(f"  {C_WARN}⚠ {msg}{RESET}")
+    _out(f"  {C_WARN}▲ {msg}{RESET}")
 
 def ui_err(msg):
     _out(f"  {C_ERR}✘ {msg}{RESET}")
 
 def ui_info(msg):
-    _out(f"  {C_ACC}ℹ{RESET} {msg}")
+    _out(f"  {C_ACC}◆{RESET} {msg}")
 
 def ask(label, hint="", secret=False):
     return safe_input(f"  {C_ACC}❯{RESET} {label}{C_DIM}{hint}{RESET} : ", secret=secret)
@@ -1799,14 +1841,21 @@ def pause_enter():
 def ui_screen(title, sub=""):
     fix_tty()
     sys.stdout.write("\033[2J\033[H")
-    rows = [b_top(), b_row(f"{C_ACC}◆{RESET} {C_VAL}{title}{RESET}")]
+    rows = [b_top("ROBLOX AUTO BOT"), b_row(f"{C_ACC}◆{RESET} {C_VAL}{title}{RESET}")]
     if sub:
         rows.append(b_row(f"{C_DIM}{sub}{RESET}"))
     rows += [b_bot(), ""]
     _out(*rows)
 
-def _menu_item(key, text, style=""):
-    return b_row(f"{C_BD}[{C_ACC}{key}{C_BD}]{RESET} {style}{text}{RESET}")
+def _menu_item(key, text, style="", hint=""):
+    if style == C_OK:
+        k = badge(key, 78, 16)
+    elif style == C_DIM:
+        k = badge(key, 238, 245)
+    else:
+        k = badge(key, 237, 141)
+    tail = f"  {C_DIM}{hint}{RESET}" if hint else ""
+    return b_row(f"{k} {style}{text}{RESET}{tail}")
 
 def print_ui(cfg):
     fix_tty()
@@ -1814,38 +1863,50 @@ def print_ui(cfg):
     missing = discord_missing_items(cfg)
     inner = _bw() - 4
 
+    def chk(ok):
+        return f"{C_OK}✔{RESET}" if ok else f"{C_ERR}✘{RESET}"
+
     place = cfg.get('place_id') or ""
+    has_place = bool(place)
     place_v = f"{C_VAL}{trim_visible(place, 22)}{RESET}" if place else f"{C_ERR}ยังไม่ได้ตั้งค่า{RESET}"
     if dc:
-        mode_v = f"{dot('ok')} {C_OK}Discord Bot{RESET}"
+        mode_v = f"{C_OK}Discord Bot{RESET}"
+        mode_ic = dot('ok')
     else:
-        mode_v = f"{dot('warn')} {C_WARN}Local {C_DIM}(ไม่ใช้ Discord){RESET}"
-    token_v = (f"{C_OK}✔ ติดตั้งแล้ว{RESET}" if cfg.get('bot_token') else f"{C_ERR}✘ ยังไม่มี{RESET}")
+        mode_v = f"{C_WARN}Local {C_DIM}(ไม่ใช้ Discord){RESET}"
+        mode_ic = dot('warn')
+    has_token = bool(cfg.get('bot_token'))
+    token_v = f"{C_OK}ตั้งค่าแล้ว{RESET}" if has_token else f"{C_ERR}ยังไม่มี{RESET}"
     n_users = len(cfg.get('allowed_users', []))
-    users_v = (f"{C_OK}{n_users} คน{RESET}" if n_users else f"{C_ERR}ยังไม่มี{RESET}")
+    users_v = f"{C_VAL}{n_users}{RESET} คน" if n_users else f"{C_ERR}ยังไม่มี{RESET}"
     if cfg.get('key_alert_enabled', True):
-        key_v = (f"{dot('ok')} เปิด {C_DIM}(ทุก "
-                 f"{max(15, int(cfg.get('key_alert_seconds', 60)))} วิ){RESET}")
+        key_ic = dot('ok')
+        key_v = (f"เปิด {C_DIM}(ทุก {max(15, int(cfg.get('key_alert_seconds', 60)))} วิ){RESET}")
     else:
-        key_v = f"{dot('err')} {C_DIM}ปิด{RESET}"
+        key_ic = dot('err')
+        key_v = f"{C_DIM}ปิด{RESET}"
 
-    svc_v = service_state_text()
+    left = f"{C_ACC}◆{RESET} {gradient('ROBLOX AUTO BOT')}"
+    right = badge("พร้อมเริ่ม", 78) if has_place else badge("ตั้งค่าก่อน", 215)
+    gap = max(2, inner - vlen(left) - vlen(right))
+
     L = [
         "\033[2J\033[H",
         b_top(),
-        b_row(f"{C_ACC}◆{RESET} {gradient('ROBLOX • GAMING CONTROL')}"),
-        b_row(f"{C_DIM}CYBER ARENA  /  AUTO REJOIN  /  LIVE MONITOR{RESET}"),
-        b_sep("สถานะ"),
-        b_row(kv("Place ID", place_v)),
-        b_row(kv("โหมด", mode_v)),
-        b_row(kv("Bot Token", token_v)),
-        b_row(kv("ผู้ควบคุม", users_v)),
-    ] + ([b_row(kv("ขาด", f"{C_WARN}{', '.join(missing)}{RESET}"))] if (not dc and len(missing) < 3) else []) + [
-        b_row(kv("Auto RAM", f"{C_VAL}{cfg.get('clear_ram_hours', 1)}{RESET} ชม./รอบ")),
-        b_row(kv("แจ้ง Key", key_v)),
+        b_row(left + " " * gap + right),
+        b_row(f"{C_DIM}Auto Rejoin · Live Monitor{RESET}"),
+        b_sep("การตั้งค่า"),
+        b_row(f"{chk(has_place)} " + kv("Place ID", place_v, 10)),
+        b_row(f"{chk(has_token)} " + kv("Bot Token", token_v, 10)),
+        b_row(f"{chk(n_users > 0)} " + kv("ผู้ควบคุม", users_v, 10)),
+    ] + ([b_row(f"{C_WARN}▲{RESET} " + kv("ขาด", f"{C_WARN}{', '.join(missing)}{RESET}", 10))]
+         if (not dc and len(missing) < 3) else []) + [
+        b_row(f"{mode_ic} " + kv("โหมด", mode_v, 10)),
+        b_row(f"{C_ACC}↻{RESET} " + kv("Auto RAM", f"ทุก {C_VAL}{cfg.get('clear_ram_hours', 1)}{RESET} ชม.", 10)),
+        b_row(f"{key_ic} " + kv("แจ้ง Key", key_v, 10)),
         b_sep("เมนู"),
-        _menu_item("1", "ตั้งค่าแมพ (Place ID / VIP)"),
-        _menu_item("2", "ตั้งค่า Discord Bot"),
+        _menu_item("1", "ตั้งค่าแมพ", hint="Place ID / VIP"),
+        _menu_item("2", "ตั้งค่า Discord Bot", hint="Token"),
         _menu_item("3", "เริ่มเฝ้าจอ & Auto Rejoin", C_OK),
         _menu_item("4", "ตั้งเวลา Auto Clear RAM"),
         _menu_item("0", "ออกจากโปรแกรม", C_DIM),
@@ -2031,19 +2092,21 @@ def _format_auto_rejoin_text():
 
 async def _send_bot_report_impl(channel, message="", include_screenshot=False):
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    pause_tag = " ⏸️ `[PAUSED]`" if STATE["paused"] else ""
 
     last_rejoin_str = "ยังไม่เคย Rejoin"
     if STATE.get("last_successful_rejoin", 0.0) > 0:
         last_rejoin_str = datetime.fromtimestamp(STATE["last_successful_rejoin"]).strftime("%Y-%m-%d %H:%M:%S")
 
-    content = f"**{get_status_text()}**{pause_tag}\n"
-    if message:
-        content += "> " + str(message).replace("\n", "\n> ") + "\n"
-    content += f"-# 🕒 {now_str}"
+    content = f"-# 🕒 อัปเดตล่าสุด {now_str}"
+    auto_hrs = float(CFG.get('auto_rejoin_hours', 0.0))
+    next_ts = (STATE.get("last_auto_rejoin", 0) + auto_hrs * 3600) if auto_hrs > 0 else 0
+    if next_ts <= time.time():
+        next_ts = 0
     info = {"place": CFG.get('place_id', ''), "rejoin": STATE['rejoin_total'],
             "last": last_rejoin_str, "auto": _format_auto_rejoin_text(),
-            "data": storage_report_text()}
+            "last_ts": STATE.get("last_successful_rejoin", 0.0), "next_ts": next_ts,
+            "status": get_status_text(), "note": str(message) if message else "",
+            "data": storage_report_text().split("\n")[0]}
 
     try:
         embed = await asyncio.to_thread(get_discord_embed, STATE["dev_name"], STATE["paused"], info)
@@ -2055,8 +2118,10 @@ async def _send_bot_report_impl(channel, message="", include_screenshot=False):
 
         if img_bytes:
             DASH["shot_time"] = datetime.now().strftime("%H:%M:%S")
-        elif DASH["shot_time"]:
-            content += f"\n🖼️ ภาพหน้าจอล่าสุดเมื่อ `{DASH['shot_time']}`"
+        if img_bytes or DASH["shot_time"]:
+            embed.set_image(url="attachment://screenshot.png")
+        if not img_bytes and DASH["shot_time"]:
+            content += f" · 🖼️ ภาพหน้าจอเมื่อ `{DASH['shot_time']}`"
         content = content[:DISCORD_MSG_LIMIT]
 
         if DASH["lock"] is None:
@@ -2659,14 +2724,14 @@ class ControlView(discord.ui.View):
         log(f"ปฏิเสธสิทธิ์: {interaction.user}", RED)
         return False
 
-    @discord.ui.button(label="📊 Get Stats", style=discord.ButtonStyle.primary, row=0, custom_id="btn_stats")
+    @discord.ui.button(label="สถานะ", emoji="📊", style=discord.ButtonStyle.primary, row=0, custom_id="btn_stats")
     async def btn_stats(self, interaction, button):
         log("เช็คสถานะจากปุ่ม", YELLOW)
         await interaction.response.defer()
         add_history("Get Stats", f"โดย {interaction.user.name}: {get_status_text()}")
         await send_bot_report(interaction.channel, "ตรวจสอบสถานะจากปุ่มกด", True)
 
-    @discord.ui.button(label="🔄 Force Rejoin", style=discord.ButtonStyle.success, row=0, custom_id="btn_rejoin")
+    @discord.ui.button(label="Rejoin", emoji="🔄", style=discord.ButtonStyle.success, row=0, custom_id="btn_rejoin")
     async def btn_rejoin(self, interaction, button):
         if _rejoin_in_progress():
             return await interaction.response.send_message("⏳ กำลัง Rejoin อยู่", ephemeral=True, delete_after=MSG_TTL)
@@ -2681,36 +2746,7 @@ class ControlView(discord.ui.View):
         spawn(do_rejoin(interaction.channel, "✅ Force Rejoin เสร็จสิ้น",
                         f"กดปุ่มโดย {interaction.user.name}", force=True))
 
-    @discord.ui.button(label="🛑 Stop Game", style=discord.ButtonStyle.danger, row=0, custom_id="btn_stop")
-    async def btn_stop(self, interaction, button):
-        log("สั่งปิดเกม", YELLOW)
-        await interaction.response.defer()
-        await aroot(f"am force-stop {PACKAGE_NAME}")
-        add_history("Stop Game", f"โดย {interaction.user.name}")
-        await interaction.followup.send("🛑 ปิดแอปแล้ว", delete_after=MSG_TTL)
-
-    @discord.ui.button(label="🧹 Clear RAM", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_ram")
-    async def btn_ram(self, interaction, button):
-        log("เคลียร์ RAM", YELLOW)
-        await interaction.response.defer()
-        await asyncio.to_thread(clear_system_ram)
-        STATE["last_ram_clear"] = time.time()
-        add_history("Clear RAM", f"โดย {interaction.user.name}")
-        await interaction.followup.send("🧹 เคลียร์ RAM แล้ว!", delete_after=MSG_TTL)
-
-    @discord.ui.button(label="🧹 Clean Termux", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_termux_junk")
-    async def btn_termux_junk(self, interaction, button):
-        log("เคลียร์ขยะ Termux", YELLOW)
-        await interaction.response.defer()
-        await asyncio.to_thread(clear_termux_junk)
-        add_history("Clean Termux", f"โดย {interaction.user.name}")
-        await interaction.followup.send("🧹 ลบขยะ Termux แล้ว!", delete_after=MSG_TTL)
-
-    @discord.ui.button(label="🗺️ Change Map", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_map")
-    async def btn_map(self, interaction, button):
-        await interaction.response.send_modal(MapModal())
-
-    @discord.ui.button(label="⏸️ Pause Auto", style=discord.ButtonStyle.secondary, row=2, custom_id="btn_pause")
+    @discord.ui.button(label="พัก", emoji="⏸️", style=discord.ButtonStyle.secondary, row=0, custom_id="btn_pause")
     async def btn_pause(self, interaction, button):
         if _rejoin_in_progress():
             return await interaction.response.send_message("⏳ กำลัง Rejoin", ephemeral=True, delete_after=MSG_TTL)
@@ -2730,7 +2766,7 @@ class ControlView(discord.ui.View):
         except Exception:
             pass
 
-    @discord.ui.button(label="▶️ Resume Auto", style=discord.ButtonStyle.success, row=2, custom_id="btn_resume")
+    @discord.ui.button(label="เดินต่อ", emoji="▶️", style=discord.ButtonStyle.success, row=0, custom_id="btn_resume")
     async def btn_resume(self, interaction, button):
         if _rejoin_in_progress():
             return await interaction.response.send_message("⏳ กำลัง Rejoin", ephemeral=True, delete_after=MSG_TTL)
@@ -2757,7 +2793,32 @@ class ControlView(discord.ui.View):
         except Exception:
             pass
 
-    @discord.ui.button(label="🗑️ Clear Logs", style=discord.ButtonStyle.secondary, row=2, custom_id="btn_clear_logs")
+    @discord.ui.button(label="ปิดเกม", emoji="⏹️", style=discord.ButtonStyle.danger, row=0, custom_id="btn_stop")
+    async def btn_stop(self, interaction, button):
+        log("สั่งปิดเกม", YELLOW)
+        await interaction.response.defer()
+        await aroot(f"am force-stop {PACKAGE_NAME}")
+        add_history("Stop Game", f"โดย {interaction.user.name}")
+        await interaction.followup.send("🛑 ปิดแอปแล้ว", delete_after=MSG_TTL)
+
+    @discord.ui.button(label="ล้าง RAM", emoji="🧹", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_ram")
+    async def btn_ram(self, interaction, button):
+        log("เคลียร์ RAM", YELLOW)
+        await interaction.response.defer()
+        await asyncio.to_thread(clear_system_ram)
+        STATE["last_ram_clear"] = time.time()
+        add_history("Clear RAM", f"โดย {interaction.user.name}")
+        await interaction.followup.send("🧹 เคลียร์ RAM แล้ว!", delete_after=MSG_TTL)
+
+    @discord.ui.button(label="ล้าง Termux", emoji="🧼", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_termux_junk")
+    async def btn_termux_junk(self, interaction, button):
+        log("เคลียร์ขยะ Termux", YELLOW)
+        await interaction.response.defer()
+        await asyncio.to_thread(clear_termux_junk)
+        add_history("Clean Termux", f"โดย {interaction.user.name}")
+        await interaction.followup.send("🧹 ลบขยะ Termux แล้ว!", delete_after=MSG_TTL)
+
+    @discord.ui.button(label="ลบ Log", emoji="🗑️", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_clear_logs")
     async def btn_clear_logs(self, interaction, button):
         log("ลบ Log เกม", YELLOW)
         await interaction.response.defer()
@@ -2765,11 +2826,31 @@ class ControlView(discord.ui.View):
         add_history("Clear Logs", f"โดย {interaction.user.name}")
         await interaction.followup.send("🗑️ ลบ Log แล้ว!", delete_after=MSG_TTL)
 
-    @discord.ui.button(label="⚙️ Edit Settings", style=discord.ButtonStyle.secondary, row=3, custom_id="btn_settings")
-    async def btn_settings(self, interaction, button):
-        await interaction.response.send_modal(SettingsModal())
+    @discord.ui.button(label="เช็คเครื่อง", emoji="🧊", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_phone_check")
+    async def btn_phone_check(self, interaction, button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            ok, detail = await _phone_test_async()
+            touch_heartbeat()
+            if ok is True:
+                result = f"✅ เครื่องตอบสนองปกติ\nรายละเอียด: {str(detail)[:900]}"
+                add_history("Phone Freeze Check", f"โดย {interaction.user.name}: ปกติ — {detail}")
+            elif ok is False:
+                result = f"⚠️ การทดสอบพบว่าเครื่องอาจไม่ตอบสนอง\nรายละเอียด: {str(detail)[:900]}"
+                add_history("Phone Freeze Check", f"โดย {interaction.user.name}: ผิดปกติ — {detail}")
+            else:
+                result = f"❔ ตรวจสอบไม่สำเร็จ/สรุปไม่ได้\nรายละเอียด: {str(detail)[:900]}"
+                add_history("Phone Freeze Check", f"โดย {interaction.user.name}: สรุปไม่ได้ — {detail}")
+            await interaction.followup.send(result, ephemeral=True)
+        except Exception as e:
+            logger.error("Discord phone check error:\n%s", traceback.format_exc())
+            await interaction.followup.send(f"❌ ตรวจสอบล้มเหลว: `{type(e).__name__}`", ephemeral=True)
 
-    @discord.ui.button(label="📂 Check AutoExec", style=discord.ButtonStyle.secondary, row=3, custom_id="btn_check_exec")
+    @discord.ui.button(label="เปลี่ยนแมพ", emoji="🗺️", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_map")
+    async def btn_map(self, interaction, button):
+        await interaction.response.send_modal(MapModal())
+
+    @discord.ui.button(label="AutoExec", emoji="📂", style=discord.ButtonStyle.secondary, row=2, custom_id="btn_check_exec")
     async def btn_check_exec(self, interaction, button):
         path = normalize_path(CFG.get("autoexec_path", ""))
         who = interaction.user.name
@@ -2809,7 +2890,7 @@ class ControlView(discord.ui.View):
             body = "\n".join(lines) if lines else "(ว่างเปล่า)"
             msg = f"📂 **พบโฟลเดอร์** `{path}`\n```\n{body[:1600]}\n```"
             if len(lines) <= 1:
-                msg += "\n\n💡 กด **📝 Add Script** เพื่อสร้างไฟล์ (โฟลเดอร์ถูกสร้างให้อัตโนมัติ)"
+                msg += "\n\n💡 กด **📝 เพิ่มสคริปต์** เพื่อสร้างไฟล์ (โฟลเดอร์ถูกสร้างให้อัตโนมัติ)"
             names = [ln.split()[-1] for ln in lines if ln.split() and not ln.startswith("total")]
             listing = (": " + ", ".join(names[:8]) + (" ..." if len(names) > 8 else "")) if names else ""
             add_history("Check AutoExec", f"โดย {who}: พบโฟลเดอร์ {path} ({len(names)} รายการ{listing})")
@@ -2819,7 +2900,7 @@ class ControlView(discord.ui.View):
             add_history("Check AutoExec", f"โดย {who}: {path} มีอยู่แต่ไม่ใช่โฟลเดอร์")
             return await _followup_temp(interaction, 
                 f"⚠️ `{path}` มีอยู่แต่ **ไม่ใช่โฟลเดอร์**\n"
-                f"💡 ลองแก้ path ใน **⚙️ Edit Settings**"
+                f"💡 ลองแก้ path ใน **⚙️ ตั้งค่า**"
             )
 
         extra = ""
@@ -2838,19 +2919,23 @@ class ControlView(discord.ui.View):
         await _followup_temp(interaction, 
             f"❌ **ไม่พบโฟลเดอร์** `{path}`{extra}\n\n"
             f"💡 **วิธีสร้าง:**\n"
-            f"• กดปุ่ม **📝 Add Script** (จะสร้างโฟลเดอร์ให้อัตโนมัติ)\n"
-            f"• หรือใช้ **⚙️ Edit Settings** แก้ path เป็นโฟลเดอร์ที่มีอยู่"
+            f"• กดปุ่ม **📝 เพิ่มสคริปต์** (จะสร้างโฟลเดอร์ให้อัตโนมัติ)\n"
+            f"• หรือใช้ **⚙️ ตั้งค่า** แก้ path เป็นโฟลเดอร์ที่มีอยู่"
         )
 
-    @discord.ui.button(label="📝 Add Script", style=discord.ButtonStyle.success, row=3, custom_id="btn_add_script")
+    @discord.ui.button(label="เพิ่มสคริปต์", emoji="📝", style=discord.ButtonStyle.success, row=2, custom_id="btn_add_script")
     async def btn_add_script(self, interaction, button):
         await interaction.response.send_modal(AddScriptModal())
 
-    @discord.ui.button(label="❌ Del Script", style=discord.ButtonStyle.danger, row=3, custom_id="btn_del_script")
+    @discord.ui.button(label="ลบสคริปต์", emoji="❌", style=discord.ButtonStyle.danger, row=2, custom_id="btn_del_script")
     async def btn_del_script(self, interaction, button):
         await interaction.response.send_modal(DeleteScriptModal())
 
-    @discord.ui.button(label="📜 ประวัติ (History)", style=discord.ButtonStyle.secondary, row=4, custom_id="btn_history")
+    @discord.ui.button(label="ตั้งค่า", emoji="⚙️", style=discord.ButtonStyle.secondary, row=2, custom_id="btn_settings")
+    async def btn_settings(self, interaction, button):
+        await interaction.response.send_modal(SettingsModal())
+
+    @discord.ui.button(label="ประวัติ", emoji="📜", style=discord.ButtonStyle.secondary, row=3, custom_id="btn_history")
     async def btn_history(self, interaction, button):
         try:
             if not REJOIN_HISTORY:
@@ -2876,7 +2961,7 @@ class ControlView(discord.ui.View):
             except Exception:
                 pass
 
-    @discord.ui.button(label="🗑️ Clear History", style=discord.ButtonStyle.secondary, row=4, custom_id="btn_clear_history")
+    @discord.ui.button(label="ล้างประวัติ", emoji="🧽", style=discord.ButtonStyle.secondary, row=3, custom_id="btn_clear_history")
     async def btn_clear_history(self, interaction, button):
         count = len(REJOIN_HISTORY)
         REJOIN_HISTORY.clear()
@@ -2885,27 +2970,7 @@ class ControlView(discord.ui.View):
         add_history("History Cleared", f"โดย {interaction.user.name} ({count} รายการ)")
         await interaction.response.send_message(f"🗑️ ล้างประวัติ {count} รายการแล้ว", delete_after=MSG_TTL)
 
-    @discord.ui.button(label="🧊 ตรวจเครื่องค้าง", style=discord.ButtonStyle.primary, row=4, custom_id="btn_phone_check")
-    async def btn_phone_check(self, interaction, button):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            ok, detail = await _phone_test_async()
-            touch_heartbeat()
-            if ok is True:
-                result = f"✅ เครื่องตอบสนองปกติ\nรายละเอียด: {str(detail)[:900]}"
-                add_history("Phone Freeze Check", f"โดย {interaction.user.name}: ปกติ — {detail}")
-            elif ok is False:
-                result = f"⚠️ การทดสอบพบว่าเครื่องอาจไม่ตอบสนอง\nรายละเอียด: {str(detail)[:900]}"
-                add_history("Phone Freeze Check", f"โดย {interaction.user.name}: ผิดปกติ — {detail}")
-            else:
-                result = f"❔ ตรวจสอบไม่สำเร็จ/สรุปไม่ได้\nรายละเอียด: {str(detail)[:900]}"
-                add_history("Phone Freeze Check", f"โดย {interaction.user.name}: สรุปไม่ได้ — {detail}")
-            await interaction.followup.send(result, ephemeral=True)
-        except Exception as e:
-            logger.error("Discord phone check error:\n%s", traceback.format_exc())
-            await interaction.followup.send(f"❌ ตรวจสอบล้มเหลว: `{type(e).__name__}`", ephemeral=True)
-
-    @discord.ui.button(label="🔌 Reboot Phone", style=discord.ButtonStyle.danger, row=4, custom_id="btn_reboot")
+    @discord.ui.button(label="รีบูตเครื่อง", emoji="🔌", style=discord.ButtonStyle.danger, row=3, custom_id="btn_reboot")
     async def btn_reboot(self, interaction, button):
         await interaction.response.send_message(
             "⚠️ ต้องการรีสตาร์ตมือถือจริงหรือไม่?", view=RebootConfirmView(), ephemeral=True, delete_after=MSG_TTL)
