@@ -18,7 +18,6 @@ import tempfile
 import traceback
 import unicodedata
 import signal
-import secrets
 import fcntl
 from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
@@ -38,8 +37,6 @@ except ImportError:
     from discord.ext import commands, tasks
 
 CYAN = "\033[96m"
-BRIGHT_CYAN = "\033[1;96m"
-BOLD_WHITE = "\033[1;97m"
 GREEN = "\033[92m"
 YELLOW = "\033[93m"
 ORANGE = "\033[38;5;208m"
@@ -65,18 +62,11 @@ def _fallback_dir():
             continue
     return os.getcwd()
 
-ROLES = ("config", "log", "hist", "dash")
 PLAIN_NAMES = {"config": "config.json", "log": "bot.log", "hist": "rejoin_history.json", "dash": "dash.json"}
-REGISTRY_FILE = os.path.join(os.path.expanduser("~"), ".rb_loc")
 LOCK_FILE = os.path.join(os.path.expanduser("~"), ".rb_lock")
-STORAGE = {"ok": False, "pending": False, "root": "", "folder": "", "names": dict(PLAIN_NAMES)}
+STORAGE = {"ok": False, "pending": False, "root": "", "folder": APP_DIR_NAME, "names": dict(PLAIN_NAMES)}
 DATA_DIR = ""
 CONFIG_FILE = LOG_FILE = HISTORY_FILE = DASH_FILE = ""
-
-def _rand_name(n):
-    first = secrets.choice("abcdefghijklmnopqrstuvwxyz")
-    rest = "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(n - 1))
-    return first + rest
 
 def _download_roots():
     home = os.path.expanduser("~")
@@ -99,79 +89,30 @@ def _try_grant_storage():
     except Exception:
         pass
 
-def _load_registry():
-    try:
-        with open(REGISTRY_FILE, "r", encoding="utf-8") as f:
-            reg = json.load(f)
-        names = reg["names"]
-        if (isinstance(reg["root"], str) and reg["root"] and isinstance(reg["folder"], str) and reg["folder"]
-                and all(isinstance(names.get(k), str) and names[k] for k in ROLES)):
-            return reg
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass
-    return None
-
-def _save_registry(reg):
-    try:
-        tmp = REGISTRY_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(reg, f)
-        os.replace(tmp, REGISTRY_FILE)
-        try:
-            os.chmod(REGISTRY_FILE, 0o600)
-        except OSError:
-            pass
-    except OSError:
-        pass
-
 def init_storage():
     global DATA_DIR, CONFIG_FILE, LOG_FILE, HISTORY_FILE, DASH_FILE
-    STORAGE.update(ok=False, pending=False, root="", folder="", names=dict(PLAIN_NAMES))
+    STORAGE.update(ok=False, pending=False, root="", folder=APP_DIR_NAME, names=dict(PLAIN_NAMES))
     target = None
-    names = dict(PLAIN_NAMES)
-    reg = _load_registry()
-    if reg:
-        root = reg["root"]
-        if not _writable_dir(root):
-            _try_grant_storage()
-        if _writable_dir(root):
-            d = os.path.join(root, reg["folder"])
-            try:
-                os.makedirs(d, exist_ok=True)
-                if os.access(d, os.W_OK):
-                    target, names = d, dict(reg["names"])
-                    STORAGE.update(root=root, folder=reg["folder"])
-            except OSError:
-                pass
-        if target is None:
-            STORAGE["pending"] = True
-    else:
+    root = next((r for r in _download_roots() if _writable_dir(r)), None)
+    if root is None:
+        _try_grant_storage()
         root = next((r for r in _download_roots() if _writable_dir(r)), None)
-        if root is None:
-            _try_grant_storage()
-            root = next((r for r in _download_roots() if _writable_dir(r)), None)
-        if root is not None:
-            folder = _rand_name(10)
-            new_names = {role: _rand_name(9) + ".dat" for role in ROLES}
-            d = os.path.join(root, folder)
-            try:
-                os.makedirs(d, exist_ok=True)
-                if os.access(d, os.W_OK):
-                    _save_registry({"root": root, "folder": folder, "names": new_names})
-                    target, names = d, new_names
-                    STORAGE.update(root=root, folder=folder)
-            except OSError:
-                pass
+    if root is not None:
+        d = os.path.join(root, APP_DIR_NAME)
+        try:
+            os.makedirs(d, exist_ok=True)
+            if os.access(d, os.W_OK):
+                target = d
+                STORAGE.update(ok=True, root=root, folder=APP_DIR_NAME)
+        except OSError:
+            pass
     if target is None:
         target = _fallback_dir()
-    else:
-        STORAGE["ok"] = True
     DATA_DIR = target
-    STORAGE["names"] = names
-    CONFIG_FILE = os.path.join(DATA_DIR, names["config"])
-    LOG_FILE = os.path.join(DATA_DIR, names["log"])
-    HISTORY_FILE = os.path.join(DATA_DIR, names["hist"])
-    DASH_FILE = os.path.join(DATA_DIR, names["dash"])
+    CONFIG_FILE = os.path.join(DATA_DIR, PLAIN_NAMES["config"])
+    LOG_FILE = os.path.join(DATA_DIR, PLAIN_NAMES["log"])
+    HISTORY_FILE = os.path.join(DATA_DIR, PLAIN_NAMES["hist"])
+    DASH_FILE = os.path.join(DATA_DIR, PLAIN_NAMES["dash"])
 
 def storage_location_text():
     if STORAGE["ok"]:
@@ -240,7 +181,7 @@ DEFAULT_CONFIG = {
     "log_stale_seconds": 180,
     "rejoin_cooldown_seconds": 45,
     "frozen_screen_checks": 4,
-    "ui_check_every_n": 2,
+    "ui_check_every_n": 4,
     "screen_check_every_n": 2,
     "frozen_hard_checks": 12,
     "device_tweaks": True,
@@ -302,7 +243,6 @@ BG_TASKS = set()
 REJOIN_HISTORY = []
 
 DASHBOARD_ACTIVE = False
-LAST_RESULT_TEXT = f"{YELLOW}🛡️ รอรับคำสั่ง...{RESET}"
 
 REASON_PLAY_STORE = "เด้งไป Play Store (เกมบังคับอัปเดตแพทช์)"
 REASON_UPGRADE_UI = "หน้าจอแจ้งให้อัปเดตเวอร์ชัน (Upgrade Required)"
@@ -380,12 +320,36 @@ RE_PATH = re.compile(
     r")(?:/|$)"
 )
 
+def extract_place_id(v):
+    v = str(v).strip()
+    m = re.search(r"(?:games/|placeId=)(\d{1,20})", v, re.I)
+    return m.group(1) if m else v
+
+def extract_vip_code(v):
+    v = str(v).strip()
+    if not v:
+        return ""
+    m = re.search(r"(?:privateServerLinkCode|linkCode)=([A-Za-z0-9_\-]+)", v, re.I)
+    if m:
+        return m.group(1)
+    m = re.search(r"roblox\.com/share\?[^\s]*?code=([A-Za-z0-9_\-]+)", v, re.I)
+    if m:
+        return f"share:{m.group(1)}"
+    if v.lower().startswith("share:"):
+        code = v.split(":", 1)[1].strip()
+        return f"share:{code}" if RE_VIP.fullmatch(code) else v
+    return v
+
 def valid_place_id(v):
-    return bool(RE_PLACE.fullmatch(str(v).strip()))
+    return bool(RE_PLACE.fullmatch(extract_place_id(v)))
 
 def valid_vip(v):
-    v = str(v).strip()
-    return v == "" or bool(RE_VIP.fullmatch(v))
+    v = extract_vip_code(v)
+    if v == "":
+        return True
+    if v.startswith("share:"):
+        return bool(RE_VIP.fullmatch(v[6:]))
+    return bool(RE_VIP.fullmatch(v))
 
 def normalize_path(v):
     v = str(v).strip()
@@ -630,10 +594,6 @@ def fmt_ago(ts):
         return f"{s // 60} นาทีที่แล้ว"
     return f"{s // 3600} ชม. {(s % 3600) // 60} นาทีที่แล้ว"
 
-def short_path(p, maxlen):
-    p = str(p)
-    return p if len(p) <= maxlen else "…" + p[-(maxlen - 1):]
-
 _LAST_DASH_RENDER = [0.0]
 _DASH_DIRTY = [False]
 
@@ -749,13 +709,10 @@ def flush_dashboard():
         print_bot_dashboard()
 
 def log(msg, color=CYAN, force_redraw=False):
-    global LAST_RESULT_TEXT
     now = datetime.now().strftime("%H:%M:%S")
     clean_msg = " ".join(str(msg).splitlines()).strip()
     logger.info(clean_msg)
     RECENT_LOGS.append((now, color, clean_msg))
-
-    LAST_RESULT_TEXT = f"{color}[{now}] {trim_visible(clean_msg, 25)}{RESET}"
     _DASH_DIRTY[0] = True
 
     if DASHBOARD_ACTIVE:
@@ -824,9 +781,9 @@ def load_config():
         elif isinstance(default, str):
             cfg[key] = "" if cfg[key] is None else str(cfg[key]).strip()
 
-    if int(cfg.get("cfg_version", 0)) < 2:
-        cfg.update({"ui_check_every_n": 2, "frozen_screen_checks": 4,
-                    "frozen_hard_checks": 12, "cfg_version": 2})
+    if int(cfg.get("cfg_version", 0)) < 3:
+        cfg.update({"ui_check_every_n": 4, "frozen_screen_checks": 4,
+                    "frozen_hard_checks": 12, "cfg_version": 3})
 
     cfg["allowed_users"] = _clean_user_ids(cfg.get("allowed_users"))
     cfg["use_discord"] = bool(cfg.get("use_discord", True))
@@ -1135,12 +1092,19 @@ async def check_internet():
         return True
 
     async def probe(host, port):
+        w = None
         try:
             _, w = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=4)
-            w.close()
             return True
         except Exception:
             return False
+        finally:
+            if w is not None:
+                try:
+                    w.close()
+                    await w.wait_closed()
+                except Exception:
+                    pass
 
     results = await asyncio.gather(
         probe("1.1.1.1", 443),
@@ -1327,8 +1291,8 @@ def get_discord_embed(dev_name, is_paused, info=None):
     return embed
 
 async def join_roblox_async(cfg):
-    place_id = str(cfg.get("place_id", "")).strip()
-    vip_code = str(cfg.get("vip_link_code", "")).strip()
+    place_id = extract_place_id(cfg.get("place_id", ""))
+    vip_code = extract_vip_code(cfg.get("vip_link_code", ""))
 
     if not valid_place_id(place_id) or not valid_vip(vip_code):
         log("Place ID หรือ VIP Code ไม่ถูกต้อง", RED)
@@ -1342,7 +1306,10 @@ async def join_roblox_async(cfg):
     })
     await asyncio.sleep(3)
 
-    if vip_code:
+    if vip_code.startswith("share:"):
+        sc = vip_code.split(":", 1)[1]
+        deep_link = f"roblox://navigation/share_links?code={sc}&type=Server"
+    elif vip_code:
         deep_link = f"roblox://placeId={place_id}&linkCode={vip_code}"
     else:
         deep_link = f"roblox://placeId={place_id}"
@@ -1735,6 +1702,10 @@ def print_ui(cfg):
         _menu_item("2", "ตั้งค่า Discord Bot", hint="Token"),
         _menu_item("3", "เริ่มเฝ้าจอ & Auto Rejoin", C_OK),
         _menu_item("4", "ตั้งเวลา Auto Clear RAM"),
+        _menu_item("5", "ดู Log ล่าสุด"),
+        _menu_item("6", "ตั้งค่าตรวจเครื่องค้าง"),
+        _menu_item("7", "ดูที่เก็บไฟล์ข้อมูล"),
+        _menu_item("8", "รีสตาร์ตมือถือ"),
         _menu_item("0", "ออกจากโปรแกรม", C_DIM),
         b_bot(),
         "",
@@ -1743,18 +1714,28 @@ def print_ui(cfg):
     sys.stdout.flush()
 
 def menu_1_set_map(cfg):
-    ui_screen("ตั้งค่าแมพ", "Place ID และ VIP Link Code ที่จะ Rejoin")
-    pid = ask("Place ID", f" [{cfg['place_id'] or '-'}]")
+    ui_screen("ตั้งค่าแมพ", "วางเลข Place ID หรือวางลิงก์แมพ/ลิงก์เซิร์ฟเวอร์ VIP เต็มๆ ได้เลย")
+    pid = ask("Place ID หรือลิงก์แมพ", f" [{cfg['place_id'] or '-'}]")
     if pid:
-        if valid_place_id(pid):
-            cfg['place_id'] = pid
+        extracted_pid = extract_place_id(pid)
+        if valid_place_id(extracted_pid):
+            cfg['place_id'] = extracted_pid
+            auto_vip = extract_vip_code(pid)
+            if auto_vip != pid.strip() and valid_vip(auto_vip):
+                cfg['vip_link_code'] = auto_vip
+                ui_info(f"ดึงรหัส VIP จากลิงก์ให้อัตโนมัติ: {auto_vip}")
         else:
-            ui_err("Place ID ต้องเป็นตัวเลขเท่านั้น")
-    vip = ask("VIP Link Code", " (ไม่มี = Enter)")
-    if valid_vip(vip):
-        cfg['vip_link_code'] = vip
-    else:
-        ui_err("VIP Code ไม่ถูกต้อง")
+            ui_err("Place ID ต้องเป็นตัวเลข หรือลิงก์แมพ Roblox ที่ถูกต้อง")
+    vip_cur = cfg.get('vip_link_code') or '-'
+    vip = ask("VIP Link / Code", f" [{vip_cur}] (วางลิงก์เต็มได้ / พิมพ์ - เพื่อลบ / Enter = คงเดิม)")
+    if vip == "-":
+        cfg['vip_link_code'] = ""
+    elif vip:
+        extracted_vip = extract_vip_code(vip)
+        if valid_vip(extracted_vip):
+            cfg['vip_link_code'] = extracted_vip
+        else:
+            ui_err("VIP Code หรือลิงก์ไม่ถูกต้อง")
     save_config(cfg)
     ui_ok("บันทึกเรียบร้อย")
     time.sleep(1.5)
@@ -2264,10 +2245,10 @@ class MapModal(discord.ui.Modal, title='ตั้งค่าเปลี่ย�
     async def on_submit(self, interaction: discord.Interaction):
         if not is_authorized(interaction.user.id):
             return await interaction.response.send_message("⛔ ไม่มีสิทธิ์", ephemeral=True, delete_after=MSG_TTL)
-        pid = self.place_id_input.value.strip()
-        vip = (self.vip_code_input.value or "").strip()
+        pid = extract_place_id(self.place_id_input.value)
+        vip = extract_vip_code(self.vip_code_input.value or "")
         if not valid_place_id(pid) or not valid_vip(vip):
-            return await interaction.response.send_message("❌ ค่าไม่ถูกต้อง", ephemeral=True, delete_after=MSG_TTL)
+            return await interaction.response.send_message("❌ Place ID หรือลิงก์ VIP ไม่ถูกต้อง", ephemeral=True, delete_after=MSG_TTL)
         audit(interaction, f"change_map pid={pid}")
         old_pid = CFG.get('place_id', '-')
         CFG['place_id'] = pid
@@ -2348,7 +2329,7 @@ class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการต�
             return await interaction.response.send_message("⛔ ไม่มีสิทธิ์", ephemeral=True, delete_after=MSG_TTL)
         errors, updates = [], {}
 
-        pid = self.inp_pid.value.strip()
+        pid = extract_place_id(self.inp_pid.value)
         if valid_place_id(pid):
             updates["place_id"] = pid
         else:
@@ -2801,7 +2782,6 @@ class ControlView(discord.ui.View):
         await interaction.response.send_message(
             "⚠️ ต้องการรีสตาร์ตมือถือจริงหรือไม่?", view=RebootConfirmView(), ephemeral=True, delete_after=MSG_TTL)
 
-SERVICE_NAME = "rbbot"
 _LOCK_FH = [None]
 
 def acquire_instance_lock():
@@ -2841,115 +2821,6 @@ def release_instance_lock():
     except OSError:
         pass
 
-def _prefix():
-    return os.environ.get("PREFIX", "")
-
-def service_dir():
-    return os.path.join(_prefix(), "var", "service", SERVICE_NAME)
-
-def service_installed():
-    return bool(_prefix()) and os.path.isfile(os.path.join(service_dir(), "run"))
-
-def _sv_env():
-    env = dict(os.environ)
-    env["SVDIR"] = os.path.join(_prefix(), "var", "service")
-    return env
-
-def _sv(*args, timeout=15):
-    exe = shutil.which(args[0])
-    if not exe:
-        return 127, ""
-    try:
-        r = subprocess.run([exe] + list(args[1:]), stdin=subprocess.DEVNULL, capture_output=True,
-                           text=True, timeout=timeout, env=_sv_env())
-        return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
-    except Exception as e:
-        return 1, repr(e)
-
-def service_state():
-    if not service_installed():
-        return "none"
-    if not shutil.which("sv"):
-        return "nosv"
-    _, out = _sv("sv", "status", SERVICE_NAME, timeout=5)
-    if out.startswith("run:"):
-        return "run"
-    if out.startswith("down:"):
-        return "down"
-    if "runsv not running" in out or "unable to change to service directory" in out:
-        return "nodaemon"
-    return "unknown"
-
-def service_state_text(st=None):
-    st = st or service_state()
-    return {
-        "run": f"{dot('ok')} {C_OK}ทำงานอยู่{RESET}",
-        "down": f"{dot('warn')} {C_WARN}หยุดอยู่{RESET}",
-        "nodaemon": f"{dot('warn')} {C_WARN}ตัวจัดการยังไม่ทำงาน{RESET}",
-        "nosv": f"{dot('err')} {C_ERR}ไม่พบคำสั่ง sv{RESET}",
-        "unknown": f"{dot('warn')} {C_WARN}ไม่ทราบสถานะ{RESET}",
-        "none": f"{C_DIM}○ ยังไม่ได้ติดตั้ง{RESET}",
-    }.get(st, "-")
-
-def _service_run_script():
-    script = os.path.abspath(__file__)
-    return ("#!" + _prefix() + "/bin/sh\n"
-            "exec 2>&1\n"
-            "sleep 10\n"
-            "cd " + shlex.quote(os.path.dirname(script)) + "\n"
-            "exec " + shlex.quote(sys.executable) + " " + shlex.quote(script) + " --service\n")
-
-def service_install():
-    if not _prefix():
-        return False, "ไม่พบ $PREFIX (ต้องรันภายใน Termux)"
-    if not shutil.which("sv-enable"):
-        ui_info("กำลังติดตั้ง termux-services ...")
-        try:
-            subprocess.run(["pkg", "install", "-y", "termux-services"], timeout=600)
-        except Exception as e:
-            return False, f"ติดตั้ง termux-services ไม่สำเร็จ: {e!r}"
-        if not shutil.which("sv-enable"):
-            return False, "ติดตั้ง termux-services ไม่สำเร็จ (ลองรัน: pkg install termux-services)"
-    d = service_dir()
-    try:
-        os.makedirs(d, exist_ok=True)
-        run_path = os.path.join(d, "run")
-        with open(run_path, "w", encoding="utf-8") as f:
-            f.write(_service_run_script())
-        os.chmod(run_path, 0o755)
-        down = os.path.join(d, "down")
-        if os.path.exists(down):
-            os.remove(down)
-    except OSError as e:
-        return False, f"สร้างไฟล์บริการไม่สำเร็จ: {e!r}"
-    if shutil.which("service-daemon"):
-        _sv("service-daemon", "start", timeout=20)
-    _sv("sv-enable", SERVICE_NAME, timeout=20)
-    time.sleep(6)
-    _sv("sv", "up", SERVICE_NAME, timeout=10)
-    st = service_state()
-    if st == "run":
-        return True, "ติดตั้งและเริ่มบริการแล้ว"
-    if st == "nodaemon":
-        return True, "ติดตั้งแล้ว แต่ตัวจัดการยังไม่ทำงาน — ปิด Termux แล้วเปิดใหม่ 1 ครั้ง"
-    return True, f"ติดตั้งแล้ว (สถานะ: {st})"
-
-def service_control(action):
-    if not service_installed():
-        return False, "ยังไม่ได้ติดตั้งบริการ"
-    rc, out = _sv("sv", action, SERVICE_NAME, timeout=15)
-    if rc != 0:
-        return False, out or "สั่งไม่สำเร็จ"
-    return True, "สั่งเริ่มบริการแล้ว" if action == "up" else "สั่งหยุดบริการแล้ว"
-
-def service_uninstall():
-    if not service_installed():
-        return True, "ยังไม่ได้ติดตั้ง"
-    _sv("sv", "down", SERVICE_NAME, timeout=15)
-    _sv("sv-disable", SERVICE_NAME, timeout=15)
-    shutil.rmtree(service_dir(), ignore_errors=True)
-    return True, "ถอนการติดตั้งบริการแล้ว"
-
 def menu_3_start_bot(cfg):
     if not acquire_instance_lock():
         ui_screen("เริ่มระบบเฝ้าจอ")
@@ -2983,7 +2854,7 @@ def menu_8_storage():
     pause_enter()
 
 def _menu_3_start_bot_impl(cfg):
-    global DASHBOARD_ACTIVE, LAST_RESULT_TEXT
+    global DASHBOARD_ACTIVE
 
     ui_screen("เริ่มระบบเฝ้าจอ", "ตรวจความพร้อมก่อนเริ่มทำงาน")
     if not cfg['place_id']:
@@ -3047,8 +2918,6 @@ def _menu_3_start_bot_impl(cfg):
     reset_dash_state()
     _NET_CACHE_UNTIL[0] = 0.0
 
-    LAST_RESULT_TEXT = (f"{YELLOW}⏳ กำลังเชื่อมต่อ Discord...{RESET}" if use_discord
-                        else f"{YELLOW}⏳ เริ่มโหมดไม่ใช้ Discord...{RESET}")
     _DASH_FIRST[0] = True
     DASHBOARD_ACTIVE = True
     print_bot_dashboard()
@@ -3101,10 +2970,12 @@ def _menu_3_start_bot_impl(cfg):
 
         STATE["check_count"] = STATE.get("check_count", 0) + 1
         cycle = STATE["check_count"]
-        ui_n = max(1, int(cfg.get("ui_check_every_n", 3)))
+        ui_n = max(1, int(cfg.get("ui_check_every_n", 4)))
         screen_n = max(1, int(cfg.get("screen_check_every_n", 2)))
         key_on = bool(cfg.get("key_alert_enabled", True))
-        want_ui = (cycle % ui_n == 0)
+        suspicious = (STATE.get("frozen_count", 0) > 0 or STATE.get("hang_count", 0) > 0
+                      or STATE.get("bg_count", 0) > 0 or STATE.get("key_hits", 0) > 0)
+        want_ui = suspicious or (cycle % ui_n == 0)
         want_screen = (cycle % screen_n == 0) or (key_on and STATE.get("key_hits", 0) > 0)
 
         probe = await abatch_root(_build_health_commands(cfg, want_ui), timeout=20)
@@ -3421,7 +3292,7 @@ def main():
     try:
         while True:
             print_ui(CFG)
-            choice = ask("เลือกเมนู", " [0-4]")
+            choice = ask("เลือกเมนู", " [0-8]")
             if choice == "1":
                 menu_1_set_map(CFG)
             elif choice == "2":
@@ -3430,6 +3301,14 @@ def main():
                 menu_3_start_bot(CFG)
             elif choice == "4":
                 menu_4_ram(CFG)
+            elif choice == "5":
+                menu_5_log()
+            elif choice == "6":
+                menu_9_phone_freeze(CFG)
+            elif choice == "7":
+                menu_8_storage()
+            elif choice == "8":
+                menu_6_reboot()
             elif choice == "0":
                 sys.exit(0)
             elif choice:
