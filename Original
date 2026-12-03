@@ -134,6 +134,10 @@ init_storage()
 PACKAGE_NAME = "com.roblox.client"
 GAME_LOG_DIR = f"/data/data/{PACKAGE_NAME}/files/appData/logs"
 EXT_LOG_DIR = f"/sdcard/Android/data/{PACKAGE_NAME}/files/appData/logs"
+LOG_GLOB = (f"/data/data/{PACKAGE_NAME}/files/appData/logs/*.log "
+            f"/data/user/*/{PACKAGE_NAME}/files/appData/logs/*.log "
+            f"/sdcard/Android/data/{PACKAGE_NAME}/files/appData/logs/*.log "
+            f"/storage/emulated/*/Android/data/{PACKAGE_NAME}/files/appData/logs/*.log")
 PNG_MAGIC = b"\x89PNG"
 SCREEN_TMP = "/data/local/tmp/orig_screen.png"
 UI_TMP = "/data/local/tmp/orig_ui.xml"
@@ -1301,7 +1305,7 @@ async def join_roblox_async(cfg):
     log("กำลังปิดเกมและเคลียร์ Log...", YELLOW)
     await abatch_root({
         "stop": f"am force-stop {PACKAGE_NAME}",
-        "rmlog": f"rm -f {GAME_LOG_DIR}/*.log {EXT_LOG_DIR}/*.log 2>/dev/null",
+        "rmlog": f"rm -f {LOG_GLOB} 2>/dev/null",
         "ram": "sync && echo 3 > /proc/sys/vm/drop_caches",
     })
     await asyncio.sleep(3)
@@ -1356,19 +1360,20 @@ def extract_active_session_logs(raw_log_text):
 
 def _build_health_commands(cfg, want_ui):
     tail_n = max(800, int(cfg.get("log_tail_lines", 1000)))
-    log_expr = f'LATEST=$(ls -t {GAME_LOG_DIR}/*.log {EXT_LOG_DIR}/*.log 2>/dev/null | head -n 1)'
+    log_expr = f'LATEST=$(ls -t {LOG_GLOB} 2>/dev/null | head -n 1)'
     cmds = {
         "alive": "echo 1",
         "pidof": f"pidof {PACKAGE_NAME} || true",
-        "focus": _t(5, "dumpsys window windows") + " | grep -E 'mCurrentFocus|mFocusedApp|mTopFullscreenOpaqueWindowState' || true",
-        "activity": _t(5, "dumpsys activity activities") + " | grep -E 'mResumedActivity|topResumedActivity|ResumedActivity' | head -n 4 || true",
-        "win_visible": (_t(4, f"dumpsys window windows | grep -B 2 -A 12 '{PACKAGE_NAME}'")
-                        + " | grep -E 'mViewVisibility|isOnScreen|isVisible' | head -n 8 || true"),
+        "focus": _t(5, "dumpsys window") + " | grep -E 'mCurrentFocus|mFocusedApp|mFocusedWindow|mTopFullscreenOpaqueWindowState|imeLayeringTarget|imeInputTarget' | head -n 25 || true",
+        "activity": _t(5, "dumpsys activity activities") + " | grep -E 'mResumedActivity|topResumedActivity|ResumedActivity|mFocusedApp|FocusedActivity' | head -n 15 || true",
+        "win_visible": (_t(4, f"dumpsys window | grep -B 2 -A 14 '{PACKAGE_NAME}'")
+                        + " | grep -E 'Window #|mViewVisibility|isOnScreen|isVisible' | head -n 30 || true"),
         "wake": _t(3, "dumpsys power") + " | grep -m1 mWakefulness= || true",
         "log_tail": f'{log_expr}; if [ -n "$LATEST" ]; then tail -n {tail_n} "$LATEST"; fi',
-        "log_age": f'{log_expr}; if [ -n "$LATEST" ]; then NOW=$(date +%s); MT=$(stat -c %Y "$LATEST" 2>/dev/null); if [ -n "$MT" ]; then echo $((NOW-MT)); fi; fi',
+        "log_age": f'{log_expr}; if [ -n "$LATEST" ]; then NOW=$(date +%s); MT=$(stat -c %Y "$LATEST" 2>/dev/null || date -r "$LATEST" +%s 2>/dev/null); if [ -n "$MT" ]; then echo $((NOW-MT)); fi; fi',
         "cpu": f"P=$(pidof {PACKAGE_NAME} | cut -d' ' -f1); [ -n \"$P\" ] && cut -d' ' -f14,15 /proc/$P/stat || true",
         "proc_state": f"P=$(pidof {PACKAGE_NAME} | cut -d' ' -f1); [ -n \"$P\" ] && cut -d' ' -f3 /proc/$P/stat || true",
+        "oom_adj": f"P=$(pidof {PACKAGE_NAME} | cut -d' ' -f1); [ -n \"$P\" ] && cat /proc/$P/oom_score_adj 2>/dev/null || true",
     }
     if want_ui:
         cmds["ui_xml"] = f"{_t(8, 'uiautomator dump ' + UI_TMP)} >/dev/null 2>&1; cat {UI_TMP} 2>/dev/null; rm -f {UI_TMP}"
@@ -1387,14 +1392,39 @@ def roblox_menu_in_ui(cfg, ui_xml):
 def _is_roblox_foreground(probe):
     focus = probe.get("focus", "")
     act = probe.get("activity", "")
+    win_vis = probe.get("win_visible", "")
     combined = f"{focus}\n{act}"
-    if not combined.strip():
-        return True, False  # ไม่ทราบสถานะแน่ชัด
-    if PACKAGE_NAME in combined:
-        win_vis = probe.get("win_visible", "")
-        if win_vis and ("isOnScreen=false" in win_vis or "isVisible=false" in win_vis or "mViewVisibility=0x8" in win_vis):
+
+    try:
+        oom = int(probe.get("oom_adj", "").strip())
+    except (ValueError, TypeError):
+        oom = None
+
+    # 1. ถ้า oom_score_adj <= 200 แปลว่า Android จัดให้โปรเซส Roblox เป็น Foreground/Visible อยู่บนหน้าจอ
+    if oom is not None and oom <= 200:
+        if "com.android.vending" in combined:
             return False, True
         return True, True
+
+    # 2. ตรวจจากชื่อแพ็กเกจใน Focus / ResumedActivity
+    if PACKAGE_NAME in combined:
+        # ต้องไม่มีหน้าต่างหลักที่กำลังแสดงอยู่ (ต้องเป็น false/0x8 ทุกตัวถึงจะถือว่าถูกซ่อนจริง)
+        has_visible = ("isOnScreen=true" in win_vis or "isVisible=true" in win_vis or "mViewVisibility=0x0" in win_vis)
+        has_hidden = ("isOnScreen=false" in win_vis or "isVisible=false" in win_vis or "mViewVisibility=0x8" in win_vis)
+        if win_vis and has_hidden and not has_visible:
+            return False, True
+        return True, True
+
+    # 3. ถ้ามีหน้าต่างของ Roblox แสดงอยู่บนจอชัดเจน (เช่นตอนเปิดเมนู Delta Executor ทับ)
+    if "isOnScreen=true" in win_vis or "isVisible=true" in win_vis:
+        return True, True
+
+    # 4. ถ้า dumpsys คืนค่าว่างเปล่า หรือมีแค่บรรทัดที่ค่าเป็น null (ไม่มีชื่อแพ็กเกจใดๆ) แปลว่าตรวจสอบไม่ได้แน่ชัด
+    if not combined.strip() or not re.search(r"[a-zA-Z0-9_]+\.[a-zA-Z0-9_.]+/", combined):
+        if oom is not None and oom >= 700:
+            return False, True
+        return True, False  # ไม่ทราบสถานะแน่ชัด
+
     return False, True
 
 def analyze_probe(cfg, probe):
@@ -1524,9 +1554,9 @@ def analyze_stall(cfg, probe):
         return False, f"Roblox เงียบ/ค้างนาน {log_age}s (Watchdog)"
 
     if focus_known and not roblox_focused:
-        if log_age is None or log_age >= max(45, stale_limit // 3):
+        if STATE["bg_count"] >= 2 and (log_age is None or log_age >= max(45, stale_limit // 3)):
             return False, "Roblox หลุดออกจากหน้าจอแต่โปรเซสยังค้างอยู่ (ไม่มี Log ใหม่)"
-        if STATE["bg_count"] >= 2:
+        if STATE["bg_count"] >= 3:
             return False, "Roblox เด้งหลุดไปอยู่เบื้องหลังแต่โปรเซสยังค้างอยู่"
 
     frozen_need = max(3, int(cfg.get("frozen_screen_checks", 6)))
@@ -2659,7 +2689,7 @@ class ControlView(discord.ui.View):
     async def btn_clear_logs(self, interaction, button):
         log("ลบ Log เกม", YELLOW)
         await interaction.response.defer()
-        await aroot(f"rm -f {GAME_LOG_DIR}/*.log {EXT_LOG_DIR}/*.log")
+        await aroot(f"rm -f {LOG_GLOB} 2>/dev/null")
         add_history("Clear Logs", f"โดย {interaction.user.name}")
         await interaction.followup.send("🗑️ ลบ Log แล้ว!", delete_after=MSG_TTL)
 
