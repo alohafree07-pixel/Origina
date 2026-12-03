@@ -537,7 +537,7 @@ def b_bot():
 
 def b_row(content=""):
     bw = _bw()
-    return f" {C_BD}│{RESET} {fit(content, bw - 4)}{RESET}\033[{bw + 1}G{C_BD}│{RESET}"
+    return f" {C_BD}│{RESET} {fit(content, bw - 4)}{RESET}\033[K\033[{bw + 1}G{C_BD}│{RESET}"
 
 def kv(label, value, lw=11):
     return f"{C_LBL}{label}{RESET}" + " " * max(1, lw - vlen(label)) + str(value)
@@ -945,15 +945,15 @@ def grab_raw_frame():
     w = int.from_bytes(buf[0:4], "little")
     h = int.from_bytes(buf[4:8], "little")
     fmt = int.from_bytes(buf[8:12], "little")
-    if w <= 0 or h <= 0 or w > 10000 or h > 10000 or fmt not in (1, 2):
+    if w <= 0 or h <= 0 or w > 10000 or h > 10000 or fmt not in (1, 2, 5):
         return None
     expected = w * h * 4
     if len(buf) < expected + 12:
         return None
     hdr = len(buf) - expected
-    if hdr not in (12, 16):
+    if not (12 <= hdr <= 32):
         hdr = 12
-    return buf, w, h, hdr
+    return buf, w, h, hdr, (fmt == 5)
 
 _SIG_OFFSET_CACHE = {}
 
@@ -972,7 +972,7 @@ def _get_sig_offsets(w, h, hdr):
     return offsets
 
 def frame_signature(frame):
-    buf, w, h, hdr = frame
+    buf, w, h, hdr = frame[0], frame[1], frame[2], frame[3]
     offsets = _get_sig_offsets(w, h, hdr)
     sig = bytearray(len(offsets) * 3)
     idx = 0
@@ -990,11 +990,11 @@ def _is_key_panel_bg(r, g, b):
 def _is_key_button_blue(r, g, b):
     return b >= 225 and g >= 170 and r <= 175 and (b - r) >= 70
 
-def detect_key_panel(buf, w, h, hdr):
+def detect_key_panel(buf, w, h, hdr, bgr=False):
     try:
         def px(x, y):
             i = hdr + (y * w + x) * 4
-            return buf[i], buf[i + 1], buf[i + 2]
+            return (buf[i + 2], buf[i + 1], buf[i]) if bgr else (buf[i], buf[i + 1], buf[i + 2])
 
         xs = [min(w - 1, int(w * (0.72 + 0.26 * i / 15))) for i in range(16)]
         ys = [min(h - 1, int(h * (0.06 + 0.88 * j / 19))) for j in range(20)]
@@ -1030,13 +1030,13 @@ def inspect_screen():
         frame = grab_raw_frame()
         if not frame:
             return False, None, False
-        buf, w, h, hdr = frame
+        buf, w, h, hdr, bgr = frame
         sig = frame_signature(frame)
-        key_panel = detect_key_panel(buf, w, h, hdr)
+        key_panel = detect_key_panel(buf, w, h, hdr, bgr)
 
         def get_rgb(px, py):
             i = hdr + (py * w + px) * 4
-            return buf[i], buf[i + 1], buf[i + 2]
+            return (buf[i + 2], buf[i + 1], buf[i]) if bgr else (buf[i], buf[i + 1], buf[i + 2])
 
         def is_modal_gray(r, g, b):
             return (50 <= r <= 66 and 52 <= g <= 68 and 54 <= b <= 70
@@ -1360,11 +1360,15 @@ def _build_health_commands(cfg, want_ui):
     cmds = {
         "alive": "echo 1",
         "pidof": f"pidof {PACKAGE_NAME} || true",
-        "focus": _t(5, "dumpsys window windows") + " | grep -E 'mCurrentFocus|mFocusedApp' || true",
+        "focus": _t(5, "dumpsys window windows") + " | grep -E 'mCurrentFocus|mFocusedApp|mTopFullscreenOpaqueWindowState' || true",
+        "activity": _t(5, "dumpsys activity activities") + " | grep -E 'mResumedActivity|topResumedActivity|ResumedActivity' | head -n 4 || true",
+        "win_visible": (_t(4, f"dumpsys window windows | grep -B 2 -A 12 '{PACKAGE_NAME}'")
+                        + " | grep -E 'mViewVisibility|isOnScreen|isVisible' | head -n 8 || true"),
         "wake": _t(3, "dumpsys power") + " | grep -m1 mWakefulness= || true",
         "log_tail": f'{log_expr}; if [ -n "$LATEST" ]; then tail -n {tail_n} "$LATEST"; fi',
         "log_age": f'{log_expr}; if [ -n "$LATEST" ]; then NOW=$(date +%s); MT=$(stat -c %Y "$LATEST" 2>/dev/null); if [ -n "$MT" ]; then echo $((NOW-MT)); fi; fi',
         "cpu": f"P=$(pidof {PACKAGE_NAME} | cut -d' ' -f1); [ -n \"$P\" ] && cut -d' ' -f14,15 /proc/$P/stat || true",
+        "proc_state": f"P=$(pidof {PACKAGE_NAME} | cut -d' ' -f1); [ -n \"$P\" ] && cut -d' ' -f3 /proc/$P/stat || true",
     }
     if want_ui:
         cmds["ui_xml"] = f"{_t(8, 'uiautomator dump ' + UI_TMP)} >/dev/null 2>&1; cat {UI_TMP} 2>/dev/null; rm -f {UI_TMP}"
@@ -1380,16 +1384,33 @@ def roblox_menu_in_ui(cfg, ui_xml):
     n = len(RE_ROBLOX_NODE.findall(ui_xml))
     return (need > 0 and n >= need), n
 
+def _is_roblox_foreground(probe):
+    focus = probe.get("focus", "")
+    act = probe.get("activity", "")
+    combined = f"{focus}\n{act}"
+    if not combined.strip():
+        return True, False  # ไม่ทราบสถานะแน่ชัด
+    if PACKAGE_NAME in combined:
+        win_vis = probe.get("win_visible", "")
+        if win_vis and ("isOnScreen=false" in win_vis or "isVisible=false" in win_vis or "mViewVisibility=0x8" in win_vis):
+            return False, True
+        return True, True
+    return False, True
+
 def analyze_probe(cfg, probe):
     if not probe_ok(probe):
         return True, REASON_PROBE_FAIL
     if not probe.get("pidof", "").strip():
         return False, "แอป Roblox ปิดตัวลง (App Crashed)"
 
+    pstate = probe.get("proc_state", "").strip()
+    if pstate in ("Z", "X", "T", "t"):
+        return False, f"โปรเซส Roblox ค้างในสถานะตาย/หยุดทำงาน (state={pstate})"
+
     grace = max(60, int(cfg.get("startup_grace_seconds", 90)))
     in_grace = time.time() - STATE.get("game_start_time", 0) < grace
 
-    focus = probe.get("focus", "")
+    focus = probe.get("focus", "") + "\n" + probe.get("activity", "")
     if "com.android.vending" in focus:
         return False, REASON_PLAY_STORE
     if "Application Not Responding" in focus:
@@ -1418,6 +1439,12 @@ def analyze_probe(cfg, probe):
             return False, "เชื่อมต่อแมพไม่สำเร็จ (Error: 529/524/26x)"
         if _LOG_RX_GEN.search(active) or "disconnection notification" in active:
             return False, "ถูกตัดการเชื่อมต่อจากเซิร์ฟเวอร์ (Disconnect)"
+        if not in_grace and any(k in active for k in (
+                "connection lost", "disconnected from game", "networkClient:remove",
+                "client replicator disconnected", "on_disconnected", "closing connection",
+                "failed to connect to the game", "game shut down", "server shut down",
+                "return to LuaApp", "leaving game", " returning to app")):
+            return False, "ตัวเกมตัดการเชื่อมต่อหรือเด้งกลับหน้าหลัก (โปรเซสยังค้างอยู่)"
 
     ui = probe.get("ui_xml", "")
     if ui:
@@ -1432,9 +1459,9 @@ def analyze_probe(cfg, probe):
             return False, "เซิร์ฟเวอร์แมพมีปัญหา (Error Code PSS4)"
         if "kicked by this experience" in ul or "you have been kicked" in ul:
             return False, "ถูกเตะออกจากแมพ (Kicked by Experience)"
-        if "disconnected" in ul and ("error code" in ul or "leave" in ul or "reconnect" in ul):
+        if "disconnected" in ul or "connection lost" in ul or "reconnect" in ul:
             return False, "หน้าจอแจ้งเตือนหลุดออกจากเกม (Disconnected)"
-        if ("log in" in ul and "sign up" in ul) or ("discover" in ul and "avatar" in ul and "connect" in ul):
+        if ("log in" in ul and "sign up" in ul) or ("discover" in ul and "avatar" in ul) or ("home" in ul and "discover" in ul):
             return False, REASON_LOBBY
         if not in_grace and not STATE.get("key_active") and not key_panel_in_ui(ui):
             is_menu, n = roblox_menu_in_ui(cfg, ui)
@@ -1472,9 +1499,7 @@ def analyze_stall(cfg, probe):
     except (TypeError, ValueError):
         log_age = None
 
-    focus = probe.get("focus", "")
-    focus_known = bool(focus.strip())
-    roblox_focused = (PACKAGE_NAME in focus) or not focus_known
+    roblox_focused, focus_known = _is_roblox_foreground(probe)
 
     if focus_known and not roblox_focused:
         STATE["bg_count"] = STATE.get("bg_count", 0) + 1
@@ -1499,10 +1524,10 @@ def analyze_stall(cfg, probe):
         return False, f"Roblox เงียบ/ค้างนาน {log_age}s (Watchdog)"
 
     if focus_known and not roblox_focused:
-        if log_age is None or log_age >= max(60, stale_limit // 2):
-            return False, "Roblox ไม่ได้อยู่หน้าจอและไม่มี Log ใหม่"
-        if STATE["bg_count"] >= 4:
-            return False, "Roblox หลุดไปอยู่เบื้องหลังนานเกินไป"
+        if log_age is None or log_age >= max(45, stale_limit // 3):
+            return False, "Roblox หลุดออกจากหน้าจอแต่โปรเซสยังค้างอยู่ (ไม่มี Log ใหม่)"
+        if STATE["bg_count"] >= 2:
+            return False, "Roblox เด้งหลุดไปอยู่เบื้องหลังแต่โปรเซสยังค้างอยู่"
 
     frozen_need = max(3, int(cfg.get("frozen_screen_checks", 6)))
     if STATE.get("frozen_count", 0) >= frozen_need and (log_age is None or log_age >= 60):
@@ -2245,8 +2270,13 @@ class MapModal(discord.ui.Modal, title='ตั้งค่าเปลี่ย�
     async def on_submit(self, interaction: discord.Interaction):
         if not is_authorized(interaction.user.id):
             return await interaction.response.send_message("⛔ ไม่มีสิทธิ์", ephemeral=True, delete_after=MSG_TTL)
-        pid = extract_place_id(self.place_id_input.value)
+        raw_pid = self.place_id_input.value.strip()
+        pid = extract_place_id(raw_pid)
         vip = extract_vip_code(self.vip_code_input.value or "")
+        if not vip:
+            auto_vip = extract_vip_code(raw_pid)
+            if auto_vip != raw_pid and valid_vip(auto_vip):
+                vip = auto_vip
         if not valid_place_id(pid) or not valid_vip(vip):
             return await interaction.response.send_message("❌ Place ID หรือลิงก์ VIP ไม่ถูกต้อง", ephemeral=True, delete_after=MSG_TTL)
         audit(interaction, f"change_map pid={pid}")
@@ -3162,7 +3192,9 @@ def _menu_3_start_bot_impl(cfg):
         if not dash_refresh.is_running():
             dash_refresh.start()
 
-        if not await aroot(f"pidof {PACKAGE_NAME}"):
+        init_probe = await abatch_root(_build_health_commands(cfg, False), timeout=15)
+        fg_ok, _ = _is_roblox_foreground(init_probe)
+        if not init_probe.get("pidof", "").strip() or not fg_ok:
             log("เปิดเกมเข้าแมพครั้งแรก...", CYAN, force_redraw=True)
             spawn(do_rejoin(channel, "✅ เข้าแมพครั้งแรกเรียบร้อย", "เริ่มระบบครั้งแรก", force=True))
 
@@ -3239,16 +3271,13 @@ def wait_device_ready(timeout=180):
     end = time.time() + timeout
     while time.time() < end:
         if run_root_text("id -u", timeout=10) == "0":
-            if STORAGE["pending"]:
+            if not STORAGE["ok"]:
                 init_storage()
                 setup_log_handler()
-            if not STORAGE["pending"]:
-                return True
+            return True
         time.sleep(5)
-    if STORAGE["pending"]:
-        ui_err("เข้าถึงโฟลเดอร์ข้อมูลใน Download ไม่ได้ จึงไม่เปิดบอท (ไม่แตะไฟล์ใด ๆ)")
-        return False
-    return True
+    ui_err("รอสิทธิ์ root เกินเวลา จึงไม่เปิดบอท")
+    return False
 
 def run_autostart():
     ui_ok("โหมดเริ่มอัตโนมัติ (--autostart)")
