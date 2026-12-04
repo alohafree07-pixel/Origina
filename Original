@@ -13,6 +13,7 @@ import glob
 import logging
 import hashlib
 import math
+import random
 import getpass
 import tempfile
 import traceback
@@ -156,11 +157,23 @@ FATAL_RETRY_SECONDS = 1800
 KEY_PANEL_CONFIRM = 2
 MSG_TTL = 60
 
+# --- Discord rate-limit / backoff ---
+DC_BACKOFF_BASE = 5               # วินาที: ดีเลย์เริ่มต้นเมื่อส่งพลาดครั้งแรก (เพิ่มเป็น 2 เท่าทุกครั้งที่พลาดซ้ำ)
+DC_BACKOFF_MAX = 300              # เพดานดีเลย์ (วินาที)
+DC_SEND_RETRIES = 3               # จำนวนครั้งที่ลองส่งต่อ 1 ข้อความ
+DC_RETRY_INLINE_MAX = 30          # ถ้าต้องรอนานกว่านี้ จะไม่รอในที่เดิม แต่ข้ามไป (ลองใหม่รอบถัดไป)
+DC_MIN_SEND_GAP = 1.0             # ระยะห่างขั้นต่ำระหว่างการเรียก Discord API แต่ละครั้ง (วินาที)
+DC_CRITICAL_MAX_WAIT = 20         # ข้อความสำคัญ: ยอมรอช่วง backoff ได้ไม่เกินกี่วินาที
+DC_NO_RETRY_STATUS = (400, 401, 403, 404)   # error ที่ลองซ้ำก็ไม่หาย
+DC_SKIP_LOG_EVERY = 60            # log "ข้ามเพราะ backoff" ไม่ถี่กว่านี้ (วินาที)
+DC_MAX_CHUNKS = 5                 # ข้อความยาวแบ่งส่งได้สูงสุดกี่ก้อน
+
 # --- ตรวจเครื่องค้าง (ทั้งเครื่อง ไม่ใช่แค่เกม) ---
 PHONE_FREEZE_CONFIRM = 2          # ทดสอบไม่ผ่านติดกันกี่ครั้งถึงยืนยันว่าเครื่องค้าง
 PHONE_TEST_COOLDOWN = 120         # ระยะห่างขั้นต่ำระหว่างการทดสอบ (วินาที) เมื่อทดสอบผ่านแล้ว
 PHONE_RECOVER_WAIT = 10           # รอหลังรีสตาร์ต SystemUI ก่อนทดสอบซ้ำ (วินาที)
 PHONE_REBOOT_WINDOW = 3 * 3600    # ช่วงเวลานับจำนวนครั้งที่รีบูต (กันรีบูตวน)
+PHONE_RETEST_INCONCLUSIVE = 3     # ผลตัดสินไม่ได้ (None) หลังรีสตาร์ต SystemUI: ทดสอบซ้ำสูงสุดกี่ครั้ง
 
 NET_CACHE_SECONDS = 30
 DASH_THROTTLE_SECONDS = 0.5
@@ -202,6 +215,10 @@ DEFAULT_CONFIG = {
     "phone_freeze_max_reboots": 2,
 }
 
+def cfg_get(cfg, key):
+    """อ่านค่า config โดยใช้ DEFAULT_CONFIG เป็น fallback ที่เดียว (ไม่ต้องกำหนดค่าซ้ำในโค้ด)"""
+    return cfg.get(key, DEFAULT_CONFIG[key])
+
 CFG = {}
 STATE = {
     "paused": False,
@@ -219,6 +236,8 @@ STATE = {
     "dev_name": "Android Device",
     "last_frame_sig": None,
     "frozen_count": 0,
+    "phone_last_sig": None,       # signature ภาพล่าสุดสำหรับนับ "เครื่องค้าง" (แยกจากของเกม)
+    "phone_frozen_count": 0,      # นับภาพนิ่งติดกันสำหรับตรวจเครื่องค้าง (รีเซ็ตแยกจาก frozen_count)
     "bg_count": 0,
     "check_count": 0,
     "discord_offline_since": 0.0,
@@ -383,11 +402,11 @@ def clean_filename(name):
 
 def is_authorized(user_id):
     try:
-        return int(user_id) in CFG.get("allowed_users", [])
+        return int(user_id) in cfg_get(CFG, "allowed_users")
     except (TypeError, ValueError):
         return False
 
-def atomic_write_json(path, data, **dump_kwargs):
+def atomic_write_json(path, data, private=False, **dump_kwargs):
     directory = os.path.dirname(os.path.abspath(path)) or "."
     payload = json.dumps(data, ensure_ascii=False, **dump_kwargs).encode("utf-8")
     fd, tmp = tempfile.mkstemp(prefix=".tmp_", dir=directory)
@@ -401,6 +420,11 @@ def atomic_write_json(path, data, **dump_kwargs):
         except OSError:
             pass
         raise
+    if private:
+        try:
+            os.chmod(path, 0o600)   # บน /sdcard (FUSE) อาจใช้ไม่ได้ จึงเป็น best-effort
+        except OSError:
+            pass
 
 def load_history():
     try:
@@ -643,21 +667,22 @@ def print_bot_dashboard():
     right = f"{C_DIM}⏱ {up}{RESET}"
     gap = max(2, inner - vlen(left) - vlen(right))
 
-    frozen_need = max(3, int(CFG.get("frozen_screen_checks", 6)))
+    frozen_need = max(3, int(cfg_get(CFG, "frozen_screen_checks")))
     frozen = min(int(STATE.get("frozen_count", 0)), frozen_need)
-    hang_need = int(CFG.get("hang_cpu_checks", 5))
+    hang_need = int(cfg_get(CFG, "hang_cpu_checks"))
     hang = min(int(STATE.get("hang_count", 0)), hang_need) if hang_need > 0 else 0
 
-    if not CFG.get("phone_freeze_enabled", True):
+    if not cfg_get(CFG, "phone_freeze_enabled"):
         pf_v = f"{C_DIM}ปิดใช้งาน{RESET}"
     else:
-        pf_need = max(2, int(CFG.get("phone_freeze_checks", 3)))
-        pf_v = bar(min(int(STATE.get("frozen_count", 0)), pf_need), pf_need)
+        pf_need = max(2, int(cfg_get(CFG, "phone_freeze_checks")))
+        pf_v = bar(min(int(STATE.get("phone_frozen_count", 0)), pf_need), pf_need)
 
     use_dc = bool(STATE.get("mode_discord"))
     net_dot = dot("err" if STATE.get("net_dropped") else "ok")
     if use_dc:
-        dc_dot = dot("err" if STATE.get("discord_offline_since", 0) > 0 else "ok")
+        dc_dot = dot("err" if STATE.get("discord_offline_since", 0) > 0 else
+                     ("warn" if dc_backoff_remaining() > 0 else "ok"))
         dc_txt = "Discord"
     else:
         dc_dot = dot("dim")
@@ -764,6 +789,51 @@ def _clean_user_ids(raw):
                 continue
     return ids
 
+# ---------------------------------------------------------------------------
+# เก็บความลับ (bot token) แยกจาก config.json
+#   config.json อยู่ใน Download (แอปอื่นที่มีสิทธิ์ storage อ่านได้)
+#   token จึงไปอยู่ใน ~/.config/rbbot/secrets.json (โฟลเดอร์ส่วนตัวของ Termux, chmod 600)
+# ---------------------------------------------------------------------------
+
+SECRET_DIR_NAME = "rbbot"
+SECRET_FILE_NAME = "secrets.json"
+
+def _secret_path():
+    d = os.path.join(os.path.expanduser("~"), ".config", SECRET_DIR_NAME)
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+        if os.access(d, os.W_OK):
+            return os.path.join(d, SECRET_FILE_NAME)
+    except OSError:
+        pass
+    return None
+
+def load_secrets():
+    p = _secret_path()
+    if p and os.path.isfile(p):
+        try:
+            data = read_json(p)
+            if isinstance(data, dict):
+                return data
+        except Exception as e:
+            logger.warning(f"อ่านไฟล์ secrets ไม่ได้: {e}")
+    return {}
+
+def save_secrets(secrets):
+    p = _secret_path()
+    if not p:
+        return False
+    try:
+        atomic_write_json(p, secrets, private=True, indent=2)
+        return True
+    except Exception as e:
+        logger.warning(f"บันทึกไฟล์ secrets ไม่ได้: {e}")
+        return False
+
 def load_config():
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     if os.path.exists(CONFIG_FILE):
@@ -791,10 +861,27 @@ def load_config():
 
     cfg["allowed_users"] = _clean_user_ids(cfg.get("allowed_users"))
     cfg["use_discord"] = bool(cfg.get("use_discord", True))
+
+    # token: ใช้จากไฟล์ส่วนตัวก่อน ถ้าไม่มีแต่ config.json เก่ามี → ย้ายไปไฟล์ส่วนตัวแล้วลบออกจาก config.json
+    tok = load_secrets().get("bot_token")
+    if isinstance(tok, str) and tok.strip():
+        cfg["bot_token"] = tok.strip()
+    elif cfg.get("bot_token"):
+        try:
+            if save_secrets({"bot_token": cfg["bot_token"]}):
+                save_config(cfg)
+                logger.info("ย้าย Bot Token ไปไฟล์ส่วนตัวแล้ว (ลบออกจาก config.json)")
+        except Exception as e:
+            logger.warning(f"ย้าย token ไม่สำเร็จ: {e}")
     return cfg
 
 def save_config(cfg):
-    atomic_write_json(CONFIG_FILE, cfg, indent=4)
+    stored = {k: v for k, v in cfg.items() if k != "bot_token"}
+    if save_secrets({"bot_token": cfg.get("bot_token", "")}):
+        atomic_write_json(CONFIG_FILE, stored, private=True, indent=4)
+    else:
+        # สร้างโฟลเดอร์ส่วนตัวไม่ได้ → เก็บรวมใน config.json (chmod 600 เท่าที่ทำได้)
+        atomic_write_json(CONFIG_FILE, cfg, private=True, indent=4)
 
 ROOT_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="root")
 TIMEOUT_BIN = [False]
@@ -1122,7 +1209,7 @@ async def check_internet():
     return ok
 
 async def send_reconnect_alert(channel, duration_sec):
-    mentions = " ".join(f"<@{uid}>" for uid in CFG.get("allowed_users", []))
+    mentions = " ".join(f"<@{uid}>" for uid in cfg_get(CFG, "allowed_users"))
     if duration_sec < 60:
         dur_text = f"{int(duration_sec)} วินาที"
     elif duration_sec < 3600:
@@ -1133,6 +1220,7 @@ async def send_reconnect_alert(channel, duration_sec):
     log(f"Discord กลับมาเชื่อมต่อ (ขาด {dur_text})", YELLOW, force_redraw=True)
     sent = await _safe_send(
         channel,
+        critical=True,
         content=(f"🔌 **บอทกลับมาเชื่อมต่อ Discord แล้ว!**\n"
                  f"⏱️ ขาดการเชื่อมต่อนานประมาณ **{dur_text}**\n"
                  f"🔄 ระบบเฝ้าจออาจไม่ได้แจ้งเตือนในช่วงเวลาดังกล่าว\n"
@@ -1328,7 +1416,7 @@ async def join_roblox_async(cfg):
         log(f"❌ เปิด Roblox ไม่สำเร็จ: {(res or 'ไม่มี output')[:160]}", RED)
         return False
 
-    wait = max(5, int(cfg.get("join_wait_seconds", 35)))
+    wait = max(5, int(cfg_get(cfg, "join_wait_seconds")))
     log(f"กำลังรอ Roblox โหลดเข้าแมพ ({wait}s)...", GREEN)
     await asyncio.sleep(wait)
     proc = await aroot(f"pidof {shlex.quote(PACKAGE_NAME)}", timeout=10)
@@ -1359,7 +1447,7 @@ def extract_active_session_logs(raw_log_text):
     return "\n".join(lines[last_join_idx:]).lower()
 
 def _build_health_commands(cfg, want_ui):
-    tail_n = max(800, int(cfg.get("log_tail_lines", 1000)))
+    tail_n = max(800, int(cfg_get(cfg, "log_tail_lines")))
     log_expr = f'LATEST=$(ls -t {LOG_GLOB} 2>/dev/null | head -n 1)'
     cmds = {
         "alive": "echo 1",
@@ -1385,7 +1473,7 @@ def probe_ok(probe):
 RE_ROBLOX_NODE = re.compile(r'package="com\.roblox\.client"')
 
 def roblox_menu_in_ui(cfg, ui_xml):
-    need = int(cfg.get("lobby_min_nodes", 25))
+    need = int(cfg_get(cfg, "lobby_min_nodes"))
     n = len(RE_ROBLOX_NODE.findall(ui_xml))
     return (need > 0 and n >= need), n
 
@@ -1437,7 +1525,7 @@ def analyze_probe(cfg, probe):
     if pstate in ("Z", "X", "T", "t"):
         return False, f"โปรเซส Roblox ค้างในสถานะตาย/หยุดทำงาน (state={pstate})"
 
-    grace = max(60, int(cfg.get("startup_grace_seconds", 90)))
+    grace = max(60, int(cfg_get(cfg, "startup_grace_seconds")))
     in_grace = time.time() - STATE.get("game_start_time", 0) < grace
 
     focus = probe.get("focus", "") + "\n" + probe.get("activity", "")
@@ -1515,14 +1603,14 @@ def analyze_stall(cfg, probe):
         return False, "แอป Roblox ปิดตัวลง (Watchdog)"
 
     now = time.time()
-    grace = max(60, int(cfg.get("startup_grace_seconds", 90)))
+    grace = max(60, int(cfg_get(cfg, "startup_grace_seconds")))
     if now - STATE.get("game_start_time", 0) < grace:
         STATE["bg_count"] = 0
         STATE["hang_count"] = 0
         STATE["cpu_last"] = None
         return True, "กำลังอยู่ในช่วงโหลดเกม"
 
-    stale_limit = max(90, int(cfg.get("log_stale_seconds", 180)))
+    stale_limit = max(90, int(cfg_get(cfg, "log_stale_seconds")))
 
     try:
         log_age = int(probe.get("log_age", "").strip())
@@ -1536,7 +1624,7 @@ def analyze_stall(cfg, probe):
     else:
         STATE["bg_count"] = 0
 
-    hang_need = int(cfg.get("hang_cpu_checks", 5))
+    hang_need = int(cfg_get(cfg, "hang_cpu_checks"))
     ticks = _cpu_ticks(probe)
     if hang_need > 0 and ticks is not None and roblox_focused:
         last = STATE.get("cpu_last")
@@ -1559,17 +1647,21 @@ def analyze_stall(cfg, probe):
         if STATE["bg_count"] >= 3:
             return False, "Roblox เด้งหลุดไปอยู่เบื้องหลังแต่โปรเซสยังค้างอยู่"
 
-    frozen_need = max(3, int(cfg.get("frozen_screen_checks", 6)))
+    frozen_need = max(3, int(cfg_get(cfg, "frozen_screen_checks")))
     if STATE.get("frozen_count", 0) >= frozen_need and (log_age is None or log_age >= 60):
         return False, "หน้าจอนิ่งสนิทและไม่มี Log ใหม่ (น่าจะหลุด/ค้าง)"
 
-    hard_need = int(cfg.get("frozen_hard_checks", 30))
+    hard_need = int(cfg_get(cfg, "frozen_hard_checks"))
     if hard_need > 0 and STATE.get("frozen_count", 0) >= max(hard_need, frozen_need):
         return False, "หน้าจอนิ่งสนิทนานเกินไป (Log ยังขยับแต่ภาพไม่เปลี่ยน)"
 
     return True, "ปกติ"
 
 def update_frozen_state(sig):
+    """อัปเดตตัวนับภาพนิ่ง 2 ชุดแยกกัน
+    - frozen_count       : ใช้ตัดสินว่า "เกม" ค้าง (รีเซ็ตเมื่อ Rejoin ฯลฯ)
+    - phone_frozen_count : ใช้ตัดสินว่า "เครื่อง" ค้าง (รีเซ็ตเมื่อทดสอบเครื่องผ่าน/กู้ได้)
+    """
     if not sig:
         return
     if sig == STATE.get("last_frame_sig"):
@@ -1577,6 +1669,11 @@ def update_frozen_state(sig):
     else:
         STATE["frozen_count"] = 0
         STATE["last_frame_sig"] = sig
+    if sig == STATE.get("phone_last_sig"):
+        STATE["phone_frozen_count"] = STATE.get("phone_frozen_count", 0) + 1
+    else:
+        STATE["phone_frozen_count"] = 0
+        STATE["phone_last_sig"] = sig
 
 def force_reboot_phone():
     """รีบูตผ่าน init โดยตรง ใช้ได้แม้ system_server ค้าง (svc power reboot จะค้างตามไปด้วย)"""
@@ -1727,9 +1824,9 @@ def print_ui(cfg):
     token_v = f"{C_OK}ตั้งค่าแล้ว{RESET}" if has_token else f"{C_ERR}ยังไม่มี{RESET}"
     n_users = len(cfg.get('allowed_users', []))
     users_v = f"{C_VAL}{n_users}{RESET} คน" if n_users else f"{C_ERR}ยังไม่มี{RESET}"
-    if cfg.get('key_alert_enabled', True):
+    if cfg_get(cfg, 'key_alert_enabled'):
         key_ic = dot('ok')
-        key_v = (f"เปิด {C_DIM}(ทุก {max(15, int(cfg.get('key_alert_seconds', 60)))} วิ){RESET}")
+        key_v = (f"เปิด {C_DIM}(ทุก {max(15, int(cfg_get(cfg, 'key_alert_seconds')))} วิ){RESET}")
     else:
         key_ic = dot('err')
         key_v = f"{C_DIM}ปิด{RESET}"
@@ -1750,7 +1847,7 @@ def print_ui(cfg):
     ] + ([b_row(f"{C_WARN}▲{RESET} " + kv("ขาด", f"{C_WARN}{', '.join(missing)}{RESET}", 10))]
          if (not dc and len(missing) < 3) else []) + [
         b_row(f"{mode_ic} " + kv("โหมด", mode_v, 10)),
-        b_row(f"{C_ACC}↻{RESET} " + kv("Auto RAM", f"ทุก {C_VAL}{cfg.get('clear_ram_hours', 1)}{RESET} ชม.", 10)),
+        b_row(f"{C_ACC}↻{RESET} " + kv("Auto RAM", f"ทุก {C_VAL}{cfg_get(cfg, 'clear_ram_hours')}{RESET} ชม.", 10)),
         b_row(f"{key_ic} " + kv("แจ้ง Key", key_v, 10)),
         b_sep("เมนู"),
         _menu_item("1", "ตั้งค่าแมพ", hint="Place ID / VIP"),
@@ -1761,6 +1858,7 @@ def print_ui(cfg):
         _menu_item("6", "ตั้งค่าตรวจเครื่องค้าง"),
         _menu_item("7", "ดูที่เก็บไฟล์ข้อมูล"),
         _menu_item("8", "รีสตาร์ตมือถือ"),
+        _menu_item("9", "ส่งข้อความไป Discord", hint="ผ่านบอท"),
         _menu_item("0", "ออกจากโปรแกรม", C_DIM),
         b_bot(),
         "",
@@ -1819,6 +1917,8 @@ def menu_2_set_bot(cfg):
         cfg['screenshot_minutes'] = int(mins)
     save_config(cfg)
     ui_ok("บันทึกเรียบร้อย")
+    if token:
+        ui_info("Bot Token ถูกเก็บในไฟล์ส่วนตัวของ Termux (ไม่อยู่ใน Download)")
     miss = discord_missing_items(cfg)
     if miss:
         ui_warn(f"Discord ยังไม่ครบ (ขาด: {', '.join(miss)}) → จะรันแบบ Local")
@@ -1831,7 +1931,7 @@ def menu_5_log():
     show_log(40)
     pause_enter()
 
-def menu_6_reboot():
+def menu_8_reboot():
     ui_screen("รีสตาร์ตมือถือ", "เครื่องจะรีบูตทันที Termux จะปิดไปด้วย")
     if ask(f"{C_ERR}พิมพ์ yes เพื่อยืนยัน{RESET}").lower() != "yes":
         ui_warn("ยกเลิกแล้ว")
@@ -1846,7 +1946,7 @@ def menu_6_reboot():
     reboot_phone()
 
 def menu_4_ram(cfg):
-    ui_screen("ตั้งค่า Auto Clear RAM", f"ตอนนี้: ทุก {cfg.get('clear_ram_hours', 1)} ชั่วโมง")
+    ui_screen("ตั้งค่า Auto Clear RAM", f"ตอนนี้: ทุก {cfg_get(cfg, 'clear_ram_hours')} ชั่วโมง")
     val = ask("เคลียร์แคชทุกกี่ชั่วโมง", " (ขั้นต่ำ 0.1)")
     try:
         if float(val) >= 0.1:
@@ -1859,20 +1959,20 @@ def menu_4_ram(cfg):
         ui_err("ไม่ใช่ตัวเลข")
     pause_enter()
 
-def menu_9_phone_freeze(cfg):
+def menu_6_phone_freeze(cfg):
     ui_screen("ตรวจเครื่องค้าง", "ภาพค้างทั้งเครื่อง + สั่งงานไม่ตอบสนอง")
-    on = cfg.get("phone_freeze_enabled", True)
-    rb = cfg.get("phone_freeze_reboot", True)
+    on = cfg_get(cfg, "phone_freeze_enabled")
+    rb = cfg_get(cfg, "phone_freeze_reboot")
     ui_info(f"ตรวจเครื่องค้าง: {'เปิด' if on else 'ปิด'} | รีสตาร์ตอัตโนมัติ: {'เปิด' if rb else 'ปิด'}")
-    ui_info(f"เริ่มทดสอบเมื่อภาพนิ่ง {cfg.get('phone_freeze_checks', 3)} รอบติด | "
-            f"รีบูตสูงสุด {cfg.get('phone_freeze_max_reboots', 2)} ครั้ง/{PHONE_REBOOT_WINDOW // 3600} ชม.")
+    ui_info(f"เริ่มทดสอบเมื่อภาพนิ่ง {cfg_get(cfg, 'phone_freeze_checks')} รอบติด | "
+            f"รีบูตสูงสุด {cfg_get(cfg, 'phone_freeze_max_reboots')} ครั้ง/{PHONE_REBOOT_WINDOW // 3600} ชม.")
     v = ask("เปิดตรวจเครื่องค้างไหม", " (y/n / Enter = คงเดิม)").lower()
     if v in ("y", "n"):
         cfg["phone_freeze_enabled"] = (v == "y")
     v = ask("รีสตาร์ตเครื่องเองเมื่อกู้ไม่ได้", " (y/n / Enter = คงเดิม)").lower()
     if v in ("y", "n"):
         cfg["phone_freeze_reboot"] = (v == "y")
-    n = ask("ภาพนิ่งกี่รอบถึงเริ่มทดสอบ", f" [{cfg.get('phone_freeze_checks', 3)}] (≥2)")
+    n = ask("ภาพนิ่งกี่รอบถึงเริ่มทดสอบ", f" [{cfg_get(cfg, 'phone_freeze_checks')}] (≥2)")
     if n.isdigit() and int(n) >= 2:
         cfg["phone_freeze_checks"] = int(n)
     save_config(cfg)
@@ -1891,17 +1991,259 @@ def spawn(coro):
     t.add_done_callback(_done)
     return t
 
-async def _safe_send(channel, **kwargs):
-    for attempt in range(3):
+# ---------------------------------------------------------------------------
+# Discord: rate-limit / backoff
+#   - ส่งพลาดซ้ำ → รอเพิ่มเป็น 2 เท่า (5s → 10s → 20s ... สูงสุด 300s) + jitter
+#   - เคารพ Retry-After ของ Discord (429)
+#   - ระหว่าง backoff ข้อความทั่วไปจะถูกข้าม ไม่ยิงซ้ำ (ข้อความสำคัญรอได้ไม่เกิน DC_CRITICAL_MAX_WAIT)
+#   - เว้นระยะขั้นต่ำระหว่างการเรียก API (DC_MIN_SEND_GAP) กันยิงรัว
+# ---------------------------------------------------------------------------
+
+DC_BACKOFF = {"fails": 0, "until": 0.0, "last_skip_log": 0.0, "last_send": 0.0}
+
+def reset_dc_backoff():
+    DC_BACKOFF.update(fails=0, until=0.0, last_skip_log=0.0, last_send=0.0)
+
+def dc_backoff_remaining():
+    return max(0.0, DC_BACKOFF["until"] - time.time())
+
+def dc_note_success():
+    DC_BACKOFF["fails"] = 0
+    DC_BACKOFF["until"] = 0.0
+
+def _retry_after_of(exc):
+    ra = getattr(exc, "retry_after", None)
+    if ra is None:
+        hdrs = getattr(getattr(exc, "response", None), "headers", None)
         try:
-            return await channel.send(**kwargs)
-        except discord.HTTPException as e:
-            if attempt == 2:
-                log(f"ส่ง Discord ล้มเหลว 3 ครั้ง: {e}", RED)
+            ra = hdrs.get("Retry-After") if hdrs else None
+        except Exception:
+            ra = None
+    try:
+        return max(0.0, float(ra)) if ra is not None else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+def dc_note_failure(exc=None):
+    """บันทึกว่าส่งพลาด แล้วคืนจำนวนวินาทีที่ควรพัก"""
+    DC_BACKOFF["fails"] += 1
+    n = DC_BACKOFF["fails"]
+    base = min(DC_BACKOFF_MAX, DC_BACKOFF_BASE * (2 ** min(n - 1, 6)))
+    delay = max(base * random.uniform(0.9, 1.1), _retry_after_of(exc))
+    DC_BACKOFF["until"] = max(DC_BACKOFF["until"], time.time() + delay)
+    return delay
+
+async def _dc_gate(critical=False):
+    """ผ่านได้ไหม: True = ส่งได้ / False = อยู่ในช่วงพัก ให้ข้าม"""
+    remain = dc_backoff_remaining()
+    if remain <= 0:
+        return True
+    if critical and remain <= DC_CRITICAL_MAX_WAIT:
+        await asyncio.sleep(remain)
+        return True
+    now = time.time()
+    if now - DC_BACKOFF["last_skip_log"] >= DC_SKIP_LOG_EVERY:
+        DC_BACKOFF["last_skip_log"] = now
+        log(f"⏳ Discord อยู่ในช่วงพัก (backoff) อีก {remain:.0f}s — ข้ามการส่งชั่วคราว", YELLOW)
+    return False
+
+async def _dc_pace():
+    """จองคิวเรียก API ให้ห่างกันอย่างน้อย DC_MIN_SEND_GAP (ไม่ต้องใช้ Lock เพราะไม่มี await คั่นกลางจังหวะจอง)"""
+    now = time.time()
+    slot = max(now, DC_BACKOFF["last_send"] + DC_MIN_SEND_GAP)
+    DC_BACKOFF["last_send"] = slot
+    if slot > now:
+        await asyncio.sleep(slot - now)
+
+async def _safe_send(channel, critical=False, **kwargs):
+    if not await _dc_gate(critical):
+        return None
+    for attempt in range(DC_SEND_RETRIES):
+        await _dc_pace()
+        try:
+            msg = await channel.send(**kwargs)
+            dc_note_success()
+            return msg
+        except Exception as e:
+            delay = dc_note_failure(e)
+            status = getattr(e, "status", None)
+            last = attempt == DC_SEND_RETRIES - 1
+            if status in DC_NO_RETRY_STATUS:
+                log(f"ส่ง Discord ไม่ได้ (HTTP {status}) — ตรวจสิทธิ์บอท/Channel: {e}", RED)
                 return None
-            log(f"ส่ง Discord ล้มเหลว ({attempt + 1}/3): {e}", YELLOW)
-            await asyncio.sleep(2 ** attempt)
+            if last or delay > DC_RETRY_INLINE_MAX:
+                log(f"ส่ง Discord ล้มเหลว ({attempt + 1}/{DC_SEND_RETRIES}) พักส่ง {delay:.0f}s: {e}", RED)
+                return None
+            log(f"ส่ง Discord ล้มเหลว ({attempt + 1}/{DC_SEND_RETRIES}) ลองใหม่ใน {delay:.0f}s: {e}", YELLOW)
+            await asyncio.sleep(delay)
     return None
+
+# ---------------------------------------------------------------------------
+# ฟังก์ชันส่งข้อความจากโปรแกรม → บอท Discord
+# ---------------------------------------------------------------------------
+
+DISCORD_LINK = {"loop": None, "get_channel": None}   # ตั้งค่าโดย Monitor เมื่อบอทพร้อม
+
+def split_discord_text(text, limit=1800, max_chunks=DC_MAX_CHUNKS):
+    """แบ่งข้อความยาวเป็นก้อน ๆ (นับแบบ UTF-16 ให้ไม่เกินลิมิตของ Discord)"""
+    chunks, cur = [], ""
+
+    def add(seg):
+        nonlocal cur
+        if cur and _u16(cur) + 1 + _u16(seg) > limit:
+            chunks.append(cur)
+            cur = seg
+        else:
+            cur = f"{cur}\n{seg}" if cur else seg
+
+    cut = max(1, limit // 2)    # 1 ตัวอักษรนับได้สูงสุด 2 หน่วย → ชิ้นละ limit//2 ตัวไม่เกินลิมิตแน่
+    for line in (str(text).splitlines() or [""]):
+        while _u16(line) > limit:
+            add(line[:cut])
+            line = line[cut:]
+        add(line)
+    if cur:
+        chunks.append(cur)
+    if len(chunks) > max_chunks:
+        chunks = chunks[:max_chunks]
+        chunks[-1] = chunks[-1][:max(1, cut - 40)] + "\n… (ตัดข้อความที่ยาวเกิน)"
+    return chunks
+
+async def discord_send_text(channel, text, mention=False, temp=False, critical=False, user_ids=None):
+    """ส่งข้อความธรรมดาเข้าห้อง Discord ผ่านบอท (มี backoff/rate-limit ในตัว)
+    - mention=True  → แท็กผู้ควบคุม (allowed_users) ท้ายข้อความ แท็กได้เฉพาะคนเหล่านี้เท่านั้น
+    - temp=True     → ลบข้อความเองหลัง MSG_TTL วินาที
+    - critical=True → ยอมรอช่วง backoff สั้น ๆ เพื่อให้ข้อความสำคัญไปถึง
+    คืนจำนวนข้อความ (ก้อน) ที่ส่งสำเร็จ"""
+    if channel is None:
+        return 0
+    text = str(text or "").strip()
+    if not text:
+        return 0
+    chunks = split_discord_text(text)
+    ids = []
+    if mention:
+        raw = user_ids if user_ids is not None else cfg_get(CFG, "allowed_users")
+        ids = _clean_user_ids(list(raw))
+        tags = " ".join(f"<@{u}>" for u in ids)
+        if tags:
+            if _u16(chunks[-1]) + 1 + _u16(tags) > DISCORD_MSG_LIMIT:
+                chunks.append(tags)
+            else:
+                chunks[-1] += "\n" + tags
+    # ปิดการแท็ก @everyone/role ในข้อความที่มาจากภายนอก อนุญาตเฉพาะ user ที่กำหนด
+    allowed = (discord.AllowedMentions(everyone=False, roles=False, replied_user=False,
+                                       users=[discord.Object(id=u) for u in ids])
+               if ids else discord.AllowedMentions.none())
+    sent = 0
+    for c in chunks:
+        kwargs = dict(content=c, allowed_mentions=allowed)
+        if temp:
+            kwargs["delete_after"] = MSG_TTL
+        if await _safe_send(channel, critical=critical, **kwargs) is None:
+            break
+        sent += 1
+    return sent
+
+def send_to_discord(text, mention=False, temp=False, critical=False, wait=True, timeout=45):
+    """เรียกจากเธรดไหนก็ได้ (หรือโค้ดส่วนอื่นของโปรแกรม) เพื่อส่งข้อความผ่านบอทที่กำลังรันอยู่
+    คืน True ถ้าส่งสำเร็จ (wait=False คืน True เมื่อสั่งส่งแล้ว) / False ถ้าบอทยังไม่พร้อม
+    ห้ามเรียกแบบ wait=True จากภายใน event loop ของบอทเอง (ใช้ await discord_send_text แทน)"""
+    loop = DISCORD_LINK.get("loop")
+    getter = DISCORD_LINK.get("get_channel")
+    if loop is None or getter is None or loop.is_closed():
+        return False
+    try:
+        channel = getter()
+    except Exception:
+        channel = None
+    if channel is None:
+        return False
+    if wait:
+        try:
+            if asyncio.get_running_loop() is loop:
+                logger.warning("send_to_discord(wait=True) ถูกเรียกจาก event loop ของบอท — ยกเลิกเพื่อกันค้าง")
+                return False
+        except RuntimeError:
+            pass
+    fut = asyncio.run_coroutine_threadsafe(
+        discord_send_text(channel, text, mention=mention, temp=temp, critical=critical), loop)
+    if not wait:
+        return True
+    try:
+        return fut.result(timeout=timeout) > 0
+    except Exception as e:
+        logger.warning(f"send_to_discord ล้มเหลว: {e!r}")
+        return False
+
+def send_message_standalone(cfg, text, mention=False):
+    """ส่งข้อความผ่านบอทแบบครั้งเดียวโดยไม่ต้องรันระบบเฝ้าจอ (login แบบ HTTP แล้วปิด)
+    ใช้กับเมนู 9 และคำสั่ง --send คืน (สำเร็จไหม, ข้อความอธิบาย)"""
+    miss = discord_missing_items(cfg)
+    if miss:
+        return False, f"ตั้งค่า Discord ไม่ครบ (ขาด: {', '.join(miss)})"
+
+    async def _go():
+        client = discord.Client(intents=discord.Intents.none())
+        try:
+            await client.login(cfg["bot_token"])
+            channel = await client.fetch_channel(int(cfg["channel_id"]))
+            if not hasattr(channel, "send"):
+                raise TypeError("ห้องนี้ส่งข้อความไม่ได้ (ไม่ใช่ห้องข้อความ)")
+            reset_dc_backoff()
+            return await discord_send_text(channel, text, mention=mention, critical=True,
+                                           user_ids=cfg.get("allowed_users"))
+        finally:
+            try:
+                await client.close()
+            except Exception:
+                pass
+
+    try:
+        sent = asyncio.run(_go())
+    except discord.LoginFailure:
+        return False, "Bot Token ไม่ถูกต้อง"
+    except discord.Forbidden:
+        return False, "บอทไม่มีสิทธิ์ในห้องนี้ (ตรวจสิทธิ์บอท / Channel ID)"
+    except discord.NotFound:
+        return False, "ไม่พบ Channel ID นี้"
+    except Exception as e:
+        return False, f"ส่งไม่สำเร็จ: {type(e).__name__}: {e}"
+    if sent <= 0:
+        return False, "ส่งไม่สำเร็จ (ดูรายละเอียดใน Log เมนู 5)"
+    return True, f"ส่งแล้ว {sent} ข้อความ"
+
+def menu_9_send_message(cfg):
+    ui_screen("ส่งข้อความไป Discord", "ส่งผ่านบอทเข้าห้องที่ตั้งค่าไว้ (ไม่ต้องรันระบบเฝ้าจอ)")
+    miss = discord_missing_items(cfg)
+    if miss:
+        ui_err(f"ตั้งค่า Discord ไม่ครบ (ขาด: {', '.join(miss)}) — ไปที่เมนู 2 ก่อน")
+        pause_enter()
+        return
+    text = ask("ข้อความ", " (พิมพ์ \\n = ขึ้นบรรทัดใหม่ / Enter ว่าง = ยกเลิก)")
+    if not text:
+        ui_warn("ยกเลิกแล้ว")
+        time.sleep(1)
+        return
+    text = text.replace("\\n", "\n")
+    mention = ask("แท็กผู้ควบคุมด้วยไหม", " (y/n)").lower() == "y"
+    ui_info("กำลังส่ง...")
+    ok, info = send_message_standalone(cfg, text, mention)
+    (ui_ok if ok else ui_err)(info)
+    add_history("Send Message", f"{'สำเร็จ' if ok else 'ล้มเหลว'}: {' '.join(text.split())[:80]}")
+    pause_enter()
+
+def _cli_send(argv):
+    """python bot.py --send "ข้อความ" [--mention]"""
+    i = argv.index("--send")
+    text = argv[i + 1] if i + 1 < len(argv) else ""
+    if not text.strip() or text.startswith("--"):
+        print('ใช้งาน: python bot.py --send "ข้อความ" [--mention]')
+        return 2
+    CFG.update(load_config())
+    ok, info = send_message_standalone(CFG, text.replace("\\n", "\n"), "--mention" in argv)
+    print(("OK: " if ok else "ERROR: ") + info)
+    return 0 if ok else 1
 
 DASH = {"msg": None, "lock": None, "shot_time": None}
 
@@ -1928,16 +2270,19 @@ async def _get_dash_msg(channel):
     if not mid:
         return None, True
     try:
+        await _dc_pace()
         DASH["msg"] = await channel.fetch_message(mid)
+        dc_note_success()
         return DASH["msg"], False
     except (discord.NotFound, discord.Forbidden):
         return None, True
     except Exception as e:
+        dc_note_failure(e)
         logger.warning(f"ดึงข้อความรายงานเดิมไม่สำเร็จ: {e!r}")
         return None, False
 
 def _format_auto_rejoin_text():
-    auto_rejoin_hrs = float(CFG.get('auto_rejoin_hours', 0.0))
+    auto_rejoin_hrs = float(cfg_get(CFG, 'auto_rejoin_hours'))
     if auto_rejoin_hrs <= 0:
         return "ปิดใช้งาน"
     remain_sec = STATE.get("last_auto_rejoin", 0) + auto_rejoin_hrs * 3600 - time.time()
@@ -1953,6 +2298,8 @@ def _format_auto_rejoin_text():
     return f"อีก {secs} วินาที"
 
 async def _send_bot_report_impl(channel, message="", include_screenshot=False):
+    if not await _dc_gate(False):
+        return
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     last_rejoin_str = "ยังไม่เคย Rejoin"
@@ -1960,7 +2307,7 @@ async def _send_bot_report_impl(channel, message="", include_screenshot=False):
         last_rejoin_str = datetime.fromtimestamp(STATE["last_successful_rejoin"]).strftime("%Y-%m-%d %H:%M:%S")
 
     content = f"-# 🕒 อัปเดตล่าสุด {now_str}"
-    auto_hrs = float(CFG.get('auto_rejoin_hours', 0.0))
+    auto_hrs = float(cfg_get(CFG, 'auto_rejoin_hours'))
     next_ts = (STATE.get("last_auto_rejoin", 0) + auto_hrs * 3600) if auto_hrs > 0 else 0
     if next_ts <= time.time():
         next_ts = 0
@@ -1995,13 +2342,16 @@ async def _send_bot_report_impl(channel, message="", include_screenshot=False):
                     kwargs = dict(content=content, embed=embed, view=view)
                     if img_bytes:
                         kwargs["attachments"] = [make_file()]
+                    await _dc_pace()
                     await msg.edit(**kwargs)
+                    dc_note_success()
                     return
                 except discord.NotFound:
                     DASH["msg"] = None
                     gone = True
                 except Exception as e:
-                    log(f"แก้ไขข้อความรายงานไม่สำเร็จ ({e}) — ข้ามรอบนี้", YELLOW)
+                    delay = dc_note_failure(e)
+                    log(f"แก้ไขข้อความรายงานไม่สำเร็จ ({e}) — พักส่ง {delay:.0f}s", YELLOW)
                     return
             if not gone:
                 log("เชื่อมต่อ Discord ไม่เสถียร — ข้ามการส่งรายงานรอบนี้", YELLOW)
@@ -2028,21 +2378,27 @@ async def send_bot_report(channel, message="", include_screenshot=False):
         log(f"ส่งรายงานพลาด: {e}", RED)
 
 async def delete_key_messages(keep_last=False):
+    if dc_backoff_remaining() > 0:
+        return    # กำลังพัก — ปล่อยไว้ก่อน (ข้อความมี delete_after อยู่แล้ว)
     msgs = list(STATE.get("key_msgs", []))
     if keep_last:
         targets, STATE["key_msgs"] = msgs[:-1], msgs[-1:]
     else:
         targets, STATE["key_msgs"] = msgs, []
-    for m in targets:
+    for idx, m in enumerate(targets):
         try:
+            await _dc_pace()
             await m.delete()
         except discord.NotFound:
             pass
         except Exception as e:
+            dc_note_failure(e)
             logger.warning(f"ลบข้อความแจ้งเตือน Key ไม่สำเร็จ: {e!r}")
+            STATE["key_msgs"] = targets[idx:] + STATE["key_msgs"]   # เก็บที่เหลือไว้ลองรอบหน้า
+            break
 
 async def send_key_alert(channel, interval):
-    mentions = " ".join(f"<@{uid}>" for uid in CFG.get("allowed_users", []))
+    mentions = " ".join(f"<@{uid}>" for uid in cfg_get(CFG, "allowed_users"))
     since = STATE.get("key_since", 0.0)
     waited = int(time.time() - since) if since > 0 else 0
     content = (f"🔑 **พบหน้าต่าง Delta ขอ Key (Welcome Back!)**\n"
@@ -2056,8 +2412,9 @@ async def send_key_alert(channel, interval):
         if img_bytes:
             kwargs["file"] = discord.File(io.BytesIO(img_bytes), filename="key_panel.png")
         sent = await asyncio.wait_for(_safe_send(channel, **kwargs), timeout=REPORT_TIMEOUT)
-        log("🔑 แท็ก Discord: พบหน้าต่าง Key", YELLOW, force_redraw=True)
-        if sent is not None and CFG.get("key_alert_delete", True):
+        if sent is not None:
+            log("🔑 แท็ก Discord: พบหน้าต่าง Key", YELLOW, force_redraw=True)
+        if sent is not None and cfg_get(CFG, "key_alert_delete"):
             STATE.setdefault("key_msgs", []).append(sent)
             await delete_key_messages(keep_last=True)
     except asyncio.TimeoutError:
@@ -2071,7 +2428,7 @@ async def handle_key_panel(channel, seen, can_clear):
         if STATE["key_hits"] < KEY_PANEL_CONFIRM:
             return
         now = time.time()
-        interval = max(15, int(CFG.get("key_alert_seconds", 60)))
+        interval = max(15, int(cfg_get(CFG, "key_alert_seconds")))
         if not STATE.get("key_active"):
             STATE["key_active"] = True
             STATE["key_since"] = now
@@ -2131,15 +2488,19 @@ def _recent_phone_reboots():
 async def _phone_freeze_notify(channel, text, temp=False):
     if not channel:
         return
-    mentions = " ".join(f"<@{uid}>" for uid in CFG.get("allowed_users", []))
-    kwargs = dict(content=f"{text}\n{mentions}"[:DISCORD_MSG_LIMIT],
-                  allowed_mentions=discord.AllowedMentions(users=True))
-    if temp:
-        kwargs["delete_after"] = MSG_TTL
     try:
-        await asyncio.wait_for(_safe_send(channel, **kwargs), timeout=REPORT_TIMEOUT)
+        await asyncio.wait_for(
+            discord_send_text(channel, text, mention=True, temp=temp, critical=not temp),
+            timeout=REPORT_TIMEOUT)
     except Exception as e:
         logger.warning(f"ส่งแจ้งเตือนเครื่องค้างไม่สำเร็จ: {e!r}")
+
+def _reset_phone_counters():
+    STATE["frozen_count"] = 0
+    STATE["last_frame_sig"] = None
+    STATE["phone_frozen_count"] = 0
+    STATE["phone_last_sig"] = None
+    STATE["cap_fail"] = 0
 
 async def recover_phone_freeze(channel, cfg, detail):
     add_history("Phone Freeze", detail)
@@ -2149,14 +2510,23 @@ async def recover_phone_freeze(channel, cfg, detail):
     for _ in range(PHONE_RECOVER_WAIT // 2):
         touch_heartbeat()
         await asyncio.sleep(2)
-    ok, _d2 = await _phone_test_async()
-    touch_heartbeat()
+
+    # ทดสอบซ้ำ — ถ้า "ตัดสินไม่ได้" (None) ให้ลองใหม่ ไม่นับเป็นเครื่องค้าง
+    ok, d2 = None, ""
+    for attempt in range(PHONE_RETEST_INCONCLUSIVE):
+        ok, d2 = await _phone_test_async()
+        touch_heartbeat()
+        if ok is not None:
+            break
+        logger.info(f"[PHONE] ทดสอบหลังรีสตาร์ต SystemUI ตัดสินไม่ได้ ({attempt + 1}/{PHONE_RETEST_INCONCLUSIVE}): {d2}")
+        for _ in range(3):
+            touch_heartbeat()
+            await asyncio.sleep(1)
 
     STATE["phone_freeze_hits"] = 0
-    if ok:
-        STATE["frozen_count"] = 0
-        STATE["last_frame_sig"] = None
-        STATE["cap_fail"] = 0
+
+    if ok is True:
+        _reset_phone_counters()
         add_history("Phone Freeze Recovered", "รีสตาร์ต SystemUI แล้วกลับมาตอบสนอง")
         log("✅ เครื่องกลับมาตอบสนองแล้ว (รีสตาร์ต SystemUI)", GREEN, force_redraw=True)
         await _phone_freeze_notify(
@@ -2164,9 +2534,21 @@ async def recover_phone_freeze(channel, cfg, detail):
             temp=True)
         return
 
+    if ok is None:
+        # ยืนยันไม่ได้ว่ายังค้างอยู่ → ไม่รีบูตเครื่อง (กันรีบูตโดยไม่จำเป็น) พักการทดสอบไว้ก่อน
+        STATE["phone_test_at"] = time.time() + 300
+        add_history("Phone Freeze Unconfirmed", f"ทดสอบซ้ำหลังรีสตาร์ต SystemUI สรุปไม่ได้: {d2}")
+        log(f"❔ รีสตาร์ต SystemUI แล้วสรุปสถานะไม่ได้ ({d2}) — ไม่รีบูต", YELLOW, force_redraw=True)
+        await _phone_freeze_notify(
+            channel,
+            f"❔ **เครื่องเคยตรวจพบว่าค้าง** ({detail})\n"
+            f"รีสตาร์ต SystemUI แล้วแต่ทดสอบซ้ำสรุปผลไม่ได้ ({d2}) — **ยังไม่รีบูต** จะตรวจใหม่ภายหลัง",
+            temp=True)
+        return
+
     STATE["phone_test_at"] = time.time() + 600
-    can_reboot = bool(cfg.get("phone_freeze_reboot", True))
-    max_rb = max(1, int(cfg.get("phone_freeze_max_reboots", 2)))
+    can_reboot = bool(cfg_get(cfg, "phone_freeze_reboot"))
+    max_rb = max(1, int(cfg_get(cfg, "phone_freeze_max_reboots")))
     if can_reboot and _recent_phone_reboots() < max_rb:
         add_history("Phone Freeze Reboot", detail)
         log("🔌 กู้ไม่ได้ → รีสตาร์ตมือถือ", RED, force_redraw=True)
@@ -2186,11 +2568,11 @@ async def recover_phone_freeze(channel, cfg, detail):
 
 async def check_phone_freeze(channel, cfg):
     """คืน True = กำลังจัดการเครื่องค้างอยู่ ให้ข้าม Rejoin ปกติในรอบนี้"""
-    if not cfg.get("phone_freeze_enabled", True):
+    if not cfg_get(cfg, "phone_freeze_enabled"):
         STATE["phone_freeze_hits"] = 0
         return False
-    need = max(2, int(cfg.get("phone_freeze_checks", 3)))
-    if STATE.get("frozen_count", 0) < need and STATE.get("cap_fail", 0) < 3:
+    need = max(2, int(cfg_get(cfg, "phone_freeze_checks")))
+    if STATE.get("phone_frozen_count", 0) < need and STATE.get("cap_fail", 0) < 3:
         STATE["phone_freeze_hits"] = 0
         return False
 
@@ -2211,6 +2593,7 @@ async def check_phone_freeze(channel, cfg):
         if hits:
             log("✅ เครื่องยังตอบสนอง (ไม่ใช่เครื่องค้าง)", GREEN)
         STATE["phone_freeze_hits"] = 0
+        STATE["phone_frozen_count"] = 0    # เครื่องผ่านแล้ว เริ่มนับใหม่ (ไม่กระทบ frozen_count ของเกม)
         STATE["cap_fail"] = 0
         logger.info(f"[PHONE] ปกติ: {detail}")
         return False
@@ -2230,7 +2613,7 @@ async def do_rejoin(channel, done_message, reason="ไม่ระบุสา�
 
     ok = False
     async with STATE["lock"]:
-        cooldown = max(10, int(CFG.get("rejoin_cooldown_seconds", 45)))
+        cooldown = max(10, int(cfg_get(CFG, "rejoin_cooldown_seconds")))
         since = time.time() - STATE.get("last_rejoin_attempt", 0.0)
         if not force and since < cooldown:
             log(f"ข้าม Rejoin (cooldown {cooldown - since:.0f}s)", YELLOW)
@@ -2240,7 +2623,7 @@ async def do_rejoin(channel, done_message, reason="ไม่ระบุสา�
 
         add_history("Rejoin", reason)
 
-        hard = max(5, int(CFG.get("join_wait_seconds", 35))) + REJOIN_HARD_TIMEOUT_EXTRA
+        hard = max(5, int(cfg_get(CFG, "join_wait_seconds"))) + REJOIN_HARD_TIMEOUT_EXTRA
         try:
             ok = await asyncio.wait_for(join_roblox_async(CFG), timeout=hard)
         except asyncio.TimeoutError:
@@ -2260,6 +2643,8 @@ async def do_rejoin(channel, done_message, reason="ไม่ระบุสา�
             STATE["cpu_last"] = None
             STATE["hang_count"] = 0
             STATE["phone_freeze_hits"] = 0
+            STATE["phone_frozen_count"] = 0   # Rejoin สำเร็จ = เครื่องยังตอบสนอง
+            STATE["phone_last_sig"] = None
             STATE["cap_fail"] = 0
             STATE["key_hits"] = 0
             STATE["key_active"] = False
@@ -2327,7 +2712,7 @@ class AddScriptModal(discord.ui.Modal, title='📝 เพิ่มสคริ�
     async def on_submit(self, interaction: discord.Interaction):
         if not is_authorized(interaction.user.id):
             return await interaction.response.send_message("⛔ ไม่มีสิทธิ์", ephemeral=True, delete_after=MSG_TTL)
-        path = normalize_path(CFG.get("autoexec_path", ""))
+        path = normalize_path(cfg_get(CFG, "autoexec_path"))
         filename = clean_filename(self.filename_input.value)
         if not filename:
             return await interaction.response.send_message("❌ ชื่อไฟล์ไม่ถูกต้อง (รองรับ .lua, .txt, .json, .cfg, .ini)", ephemeral=True, delete_after=MSG_TTL)
@@ -2356,7 +2741,7 @@ class DeleteScriptModal(discord.ui.Modal, title='🗑️ ลบสคริป�
     async def on_submit(self, interaction: discord.Interaction):
         if not is_authorized(interaction.user.id):
             return await interaction.response.send_message("⛔ ไม่มีสิทธิ์", ephemeral=True, delete_after=MSG_TTL)
-        path = normalize_path(CFG.get("autoexec_path", ""))
+        path = normalize_path(cfg_get(CFG, "autoexec_path"))
         filename = clean_filename(self.filename_input.value)
         if not filename or not valid_path(path):
             return await interaction.response.send_message("❌ ไม่ถูกต้อง", ephemeral=True, delete_after=MSG_TTL)
@@ -2376,11 +2761,11 @@ class DeleteScriptModal(discord.ui.Modal, title='🗑️ ลบสคริป�
 class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการตั้งค่า (Settings)'):
     def __init__(self):
         super().__init__()
-        self.inp_pid = discord.ui.TextInput(label='Place ID', default=str(CFG.get('place_id', '')), required=True)
-        self.inp_sm = discord.ui.TextInput(label='รอบแคปหน้าจอ (นาที)', default=str(CFG.get('screenshot_minutes', 10)), required=True)
-        self.inp_rh = discord.ui.TextInput(label='รอบ Clear RAM (ชั่วโมง)', default=str(CFG.get('clear_ram_hours', 1.0)), required=True)
-        self.inp_auto_rejoin = discord.ui.TextInput(label='บังคับรีจอยอัตโนมัติ (ชั่วโมง, 0=ปิด)', default=str(CFG.get('auto_rejoin_hours', 0.0)), required=True)
-        self.inp_exec = discord.ui.TextInput(label='โฟลเดอร์ AutoExec', default=str(CFG.get('autoexec_path', '/sdcard/Delta/autoexec')), required=True)
+        self.inp_pid = discord.ui.TextInput(label='Place ID', default=str(cfg_get(CFG, 'place_id')), required=True)
+        self.inp_sm = discord.ui.TextInput(label='รอบแคปหน้าจอ (นาที)', default=str(cfg_get(CFG, 'screenshot_minutes')), required=True)
+        self.inp_rh = discord.ui.TextInput(label='รอบ Clear RAM (ชั่วโมง)', default=str(cfg_get(CFG, 'clear_ram_hours')), required=True)
+        self.inp_auto_rejoin = discord.ui.TextInput(label='บังคับรีจอยอัตโนมัติ (ชั่วโมง, 0=ปิด)', default=str(cfg_get(CFG, 'auto_rejoin_hours')), required=True)
+        self.inp_exec = discord.ui.TextInput(label='โฟลเดอร์ AutoExec', default=str(cfg_get(CFG, 'autoexec_path')), required=True)
         for item in (self.inp_pid, self.inp_sm, self.inp_rh, self.inp_auto_rejoin, self.inp_exec):
             self.add_item(item)
 
@@ -2430,7 +2815,7 @@ class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการต�
 
         audit(interaction, "edit_settings")
 
-        old_arh = float(CFG.get('auto_rejoin_hours', 0.0))
+        old_arh = float(cfg_get(CFG, 'auto_rejoin_hours'))
         new_arh = updates.get("auto_rejoin_hours", old_arh)
         if old_arh != new_arh:
             STATE["last_auto_rejoin"] = time.time()
@@ -2719,7 +3104,7 @@ class ControlView(discord.ui.View):
 
     @discord.ui.button(label="AutoExec", emoji="📂", style=discord.ButtonStyle.secondary, row=2, custom_id="btn_check_exec")
     async def btn_check_exec(self, interaction, button):
-        path = normalize_path(CFG.get("autoexec_path", ""))
+        path = normalize_path(cfg_get(CFG, "autoexec_path"))
         who = interaction.user.name
         await interaction.response.defer()
 
@@ -2896,7 +3281,7 @@ def menu_3_start_bot(cfg):
 def _sigterm_handler(signum, frame):
     raise KeyboardInterrupt()
 
-def menu_8_storage():
+def menu_7_storage():
     ui_screen("ที่เก็บข้อมูล", "ตำแหน่งและชื่อไฟล์ที่ระบบสร้างไว้")
     names = STORAGE["names"]
     rows = [b_top(), b_row(kv("โฟลเดอร์", f"{C_OK if STORAGE['ok'] else C_WARN}{storage_location_text()}{RESET}")),
@@ -2905,17 +3290,470 @@ def menu_8_storage():
         p = os.path.join(DATA_DIR, names[role])
         size = f"{os.path.getsize(p)} B" if os.path.isfile(p) else "ยังไม่มี"
         rows.append(b_row(kv(label, f"{names[role]}  {C_DIM}{size}{RESET}")))
-    rows += [b_bot(), f"  {C_DIM}ตำแหน่งเต็ม: {DATA_DIR}{RESET}", ""]
+    sp = _secret_path()
+    if sp and os.path.isfile(sp):
+        rows.append(b_row(kv("token", f"{SECRET_FILE_NAME}  {C_OK}ส่วนตัว (600){RESET}")))
+    else:
+        rows.append(b_row(kv("token", f"{C_DIM}ยังไม่มีไฟล์ส่วนตัว{RESET}")))
+    rows += [b_bot(), f"  {C_DIM}ตำแหน่งเต็ม: {DATA_DIR}{RESET}"]
+    if sp:
+        rows.append(f"  {C_DIM}ตำแหน่ง token: {sp}{RESET}")
+    rows.append("")
     _out(*rows)
     if not STORAGE["ok"]:
         ui_warn("ตอนนี้ใช้โฟลเดอร์สำรองในเครื่อง เพราะเขียนโฟลเดอร์ Download ไม่ได้")
     ui_info("บอทแจ้งตำแหน่งนี้ใน Dashboard ของ Discord ด้วย")
+    ui_info("Bot Token แยกเก็บในโฟลเดอร์ส่วนตัวของ Termux — แอปอื่นอ่านไม่ได้")
     ui_warn("อย่าลบโฟลเดอร์นี้ ถ้าลบ ค่าตั้งค่าทั้งหมดจะหาย")
     pause_enter()
 
-def _menu_3_start_bot_impl(cfg):
-    global DASHBOARD_ACTIVE
+# ---------------------------------------------------------------------------
+# Monitor: ระบบเฝ้าเกม/เครื่อง + Discord Bot (แยกออกมาจาก _menu_3_start_bot_impl)
+# ---------------------------------------------------------------------------
 
+class Monitor:
+    def __init__(self, cfg, use_discord):
+        self.cfg = cfg
+        self.use_discord = bool(use_discord)
+        self.channel_id = int(cfg['channel_id']) if self.use_discord else 0
+        self.bot = None
+        self.ready_once = False
+
+        if self.use_discord:
+            self.bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
+            self._register_events()
+
+        interval = max(5, int(cfg_get(cfg, 'check_interval')))
+        self.game_monitor_loop = tasks.loop(seconds=interval)(self._monitor_loop_body)
+        self.bot_watchdog = tasks.loop(seconds=WATCHDOG_INTERVAL)(self._watchdog_body)
+        self.dash_refresh = tasks.loop(seconds=3)(self._dash_refresh_body)
+        self.game_monitor_loop.before_loop(self._wait_ready)
+        self.bot_watchdog.before_loop(self._wait_ready)
+
+    # ---------- เตรียมระบบ / สถานะ ----------
+
+    def prepare_environment(self):
+        TIMEOUT_BIN[0] = bool(run_root_text("command -v timeout", timeout=10))
+        if cfg_get(self.cfg, "device_tweaks"):
+            run_root_text(
+                "dumpsys deviceidle whitelist +com.termux >/dev/null 2>&1; "
+                "settings put global settings_enable_monitor_phantom_procs false >/dev/null 2>&1; "
+                "device_config put activity_manager max_phantom_processes 2147483647 >/dev/null 2>&1; "
+                "svc power stayon true >/dev/null 2>&1; true", timeout=20)
+
+        try:
+            subprocess.run(["termux-wake-lock"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+        STATE["dev_name"] = run_root_text("getprop ro.product.model") or "Android Device"
+        load_history()
+        add_history("Bot Start", "เริ่มระบบเฝ้าจอ")
+
+    def reset_state(self):
+        now = time.time()
+        STATE.update({
+            "paused": False, "last_screenshot": now, "last_ram_clear": now,
+            "game_start_time": now, "fail_count": 0, "loop_restarts": 0,
+            "net_dropped": False, "last_rejoin_attempt": 0.0, "lock": None,
+            "last_frame_sig": None, "frozen_count": 0, "bg_count": 0,
+            "phone_last_sig": None, "phone_frozen_count": 0,
+            "check_count": 0, "discord_offline_since": 0.0, "rejoin_per_user": {},
+            "last_heartbeat": now, "bot_unresponsive": False, "probe_fail": 0,
+            "last_successful_rejoin": 0.0, "last_auto_rejoin": now,
+            "auto_paused": False, "auto_paused_at": 0.0, "rejoin_started": 0.0,
+            "key_hits": 0, "key_active": False, "key_since": 0.0, "last_key_alert": 0.0,
+            "key_msgs": [], "hang_count": 0, "cpu_last": None,
+            "phone_freeze_hits": 0, "phone_test_at": 0.0, "phone_alert_at": 0.0, "cap_fail": 0,
+            "mode_discord": self.use_discord, "session_start": now,
+        })
+        reset_dash_state()
+        reset_dc_backoff()
+        _NET_CACHE_UNTIL[0] = 0.0
+
+    # ---------- ตัวช่วย ----------
+
+    def get_channel(self):
+        return self.bot.get_channel(self.channel_id) if self.bot else None
+
+    async def say(self, text, **kwargs):
+        """ส่งข้อความธรรมดาเข้าห้อง Discord (ดู discord_send_text) คืนจำนวนข้อความที่ส่งสำเร็จ"""
+        return await discord_send_text(self.get_channel(), text, **kwargs)
+
+    async def hb_sleep(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            if STATE["paused"]:
+                return
+            touch_heartbeat()
+            await asyncio.sleep(min(5, max(0.1, end - time.time())))
+
+    async def _wait_ready(self):
+        if self.bot:
+            await self.bot.wait_until_ready()
+
+    # ---------- รอบตรวจ (แยกเป็นขั้นตอนย่อยเพื่อให้อ่าน/ทดสอบง่าย) ----------
+
+    def _auto_resume_if_due(self):
+        """True = เดินรอบตรวจต่อได้ (ไม่ได้ paused หรือเพิ่งครบเวลาหยุดอัตโนมัติ)"""
+        if not STATE["paused"]:
+            return True
+        if STATE.get("auto_paused") and time.time() - STATE.get("auto_paused_at", 0) >= FATAL_RETRY_SECONDS:
+            STATE.update({"paused": False, "auto_paused": False, "fail_count": 0})
+            add_history("Auto Resume", "ลองใหม่หลังหยุดอัตโนมัติ (เผื่ออัปเดตแล้ว)")
+            log("▶️ ลองเดินระบบต่ออัตโนมัติ", YELLOW, force_redraw=True)
+            return True
+        return False
+
+    async def _handle_network(self, channel):
+        """True = จบรอบนี้ (เน็ตหลุด หรือเพิ่งกลับมาและ Rejoin ไปแล้ว)"""
+        if not await check_internet():
+            if not STATE["net_dropped"]:
+                add_history("Net Drop", "ตรวจพบเน็ตหลุด")
+            STATE["net_dropped"] = True
+            log("⚠️ เน็ตหลุด! รอสัญญาณ...", RED, force_redraw=True)
+            return True
+
+        if STATE.get("net_dropped"):
+            STATE["net_dropped"] = False
+            add_history("Net Restore", "เน็ตกลับมาเชื่อมต่อ")
+            log("🌐 เน็ตกลับมา! Rejoin...", YELLOW, force_redraw=True)
+            if channel:
+                await send_bot_report(channel, "🌐 **เน็ตกลับมาแล้ว!** Rejoin...", True)
+            await do_rejoin(channel, "✅ Rejoin หลังเน็ตหลุดสำเร็จ", "เน็ตกลับมาเชื่อมต่อ", force=True)
+            return True
+        return False
+
+    def _plan_checks(self):
+        """ตัดสินว่ารอบนี้ต้องดึง UI / ตรวจภาพหน้าจอไหม (คืน want_ui, want_screen, key_on)"""
+        cfg = self.cfg
+        STATE["check_count"] = STATE.get("check_count", 0) + 1
+        cycle = STATE["check_count"]
+        ui_n = max(1, int(cfg_get(cfg, "ui_check_every_n")))
+        screen_n = max(1, int(cfg_get(cfg, "screen_check_every_n")))
+        key_on = bool(cfg_get(cfg, "key_alert_enabled"))
+        suspicious = (STATE.get("frozen_count", 0) > 0 or STATE.get("hang_count", 0) > 0
+                      or STATE.get("bg_count", 0) > 0 or STATE.get("key_hits", 0) > 0)
+        want_ui = suspicious or (cycle % ui_n == 0)
+        want_screen = (cycle % screen_n == 0) or (key_on and STATE.get("key_hits", 0) > 0)
+        return want_ui, want_screen, key_on
+
+    async def _check_probe(self, probe, channel):
+        """False = ติดต่อ root ไม่ได้ ให้ข้ามรอบนี้"""
+        if probe_ok(probe):
+            STATE["probe_fail"] = 0
+            return True
+        STATE["probe_fail"] += 1
+        log(f"⚠️ ติดต่อ root ไม่ได้ ({STATE['probe_fail']}) ข้ามรอบตรวจ", YELLOW)
+        if STATE["probe_fail"] == PROBE_FAIL_ALERT and channel:
+            await send_bot_report(channel, "🔒 **ติดต่อ root (su) ไม่ได้ต่อเนื่อง** ระบบจึงข้ามการตรวจ/Rejoin")
+        return False
+
+    async def _wake_if_asleep(self, probe):
+        wake = probe.get("wake", "")
+        if "Asleep" in wake or "Dozing" in wake:
+            log("📴 จอดับ/เครื่องหลับ → ปลุกเครื่อง", YELLOW)
+            await aroot("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard 2>/dev/null; true")
+
+    async def _screen_step(self, healthy, reason, want_screen):
+        """ตรวจภาพหน้าจอ → คืน (healthy, reason, screen_checked, key_screen)"""
+        screen_checked = False
+        key_screen = False
+        if want_screen:
+            dialog, sig, key_screen = await asyncio.to_thread(inspect_screen)
+            screen_checked = True
+            STATE["cap_fail"] = 0 if sig else STATE.get("cap_fail", 0) + 1
+            if healthy and dialog:
+                healthy, reason = False, "ตรวจพบกล่อง Disconnected บนหน้าจอ"
+            else:
+                update_frozen_state(sig)
+            touch_heartbeat()
+        return healthy, reason, screen_checked, key_screen
+
+    async def _confirm_lobby(self):
+        """ยืนยันอาการหลุดมาหน้าเมนู (True = ยืนยันแล้ว)"""
+        await self.hb_sleep(8)
+        p2 = await abatch_root(_build_health_commands(self.cfg, True), timeout=20)
+        if not probe_ok(p2) or analyze_probe(self.cfg, p2)[1] != REASON_LOBBY:
+            log("ไม่ยืนยันอาการหลุดมาหน้าเมนู ข้ามรอบนี้", YELLOW)
+            return False
+        return True
+
+    async def _handle_fatal(self, channel, reason):
+        """เกมบังคับอัปเดต: ยืนยันหลายรอบแล้วหยุดอัตโนมัติ (False = ไม่ยืนยัน ข้ามรอบนี้)"""
+        for _ in range(FATAL_CONFIRM - 1):
+            await self.hb_sleep(20)
+            p2 = await abatch_root(_build_health_commands(self.cfg, True), timeout=20)
+            r2 = analyze_probe(self.cfg, p2)[1] if probe_ok(p2) else None
+            if r2 != reason:
+                log("ไม่ยืนยันอาการ 'ต้องอัปเดต' (น่าจะเป็นป๊อปอัปชั่วคราว) ข้ามรอบนี้", YELLOW)
+                return False
+        STATE["paused"] = True
+        STATE["auto_paused"] = True
+        STATE["auto_paused_at"] = time.time()
+        await aroot(f"am force-stop {PACKAGE_NAME}")
+        add_history("Auto Pause", f"ต้องอัปเดต: {reason}")
+        if channel:
+            await send_bot_report(
+                channel,
+                f"🚨 **หยุดอัตโนมัติ:** {reason}\n👉 *อัปเดตแอปแล้วกด ▶️ Resume "
+                f"(หรือรอ — บอทจะลองใหม่เองใน {FATAL_RETRY_SECONDS // 60} นาที)*", True)
+        return True
+
+    async def _handle_unhealthy(self, channel, reason):
+        log(f"⚠️ {reason}", RED, force_redraw=True)
+
+        if reason == REASON_LOBBY and not await self._confirm_lobby():
+            return
+
+        if reason in FATAL_REASONS:
+            await self._handle_fatal(channel, reason)
+            return
+
+        STATE["fail_count"] += 1
+        fails = STATE["fail_count"]
+        delay = min(30 * (fails - 1), 300)
+        msg = f"⚠️ **ปัญหา:** {reason}\n🔄 Rejoin ครั้งที่ {fails}"
+        if delay:
+            msg += f" (รอ {delay}s)"
+        if fails >= MAX_FAILS_ALERT:
+            msg += "\n🚨 **Rejoin หลายครั้งติด!** ตรวจสอบเครื่อง/ไอดี"
+        if channel:
+            await send_bot_report(channel, msg, True)
+        if delay:
+            await self.hb_sleep(delay)
+            if STATE["paused"]:
+                return
+        await do_rejoin(channel, "✅ **Rejoin สำเร็จ**", f"ตรวจพบปัญหา: {reason}")
+
+    async def _periodic_tasks(self, channel, now):
+        """งานตามรอบเมื่อทุกอย่างปกติ: บังคับรีจอย / เคลียร์ RAM / รายงานหน้าจอ"""
+        cfg = self.cfg
+        auto_rejoin_hrs = float(cfg_get(cfg, 'auto_rejoin_hours'))
+        if auto_rejoin_hrs > 0 and now - STATE.get("last_auto_rejoin", 0) >= auto_rejoin_hrs * 3600:
+            log(f"⏰ ถึงเวลาบังคับรีจอยอัตโนมัติ (รอบละ {auto_rejoin_hrs} ชม.)", YELLOW, force_redraw=True)
+            add_history("Auto Rejoin", f"รอบ {auto_rejoin_hrs} ชม.")
+            if channel:
+                await send_bot_report(channel, f"⏰ **ถึงเวลาบังคับรีจอยอัตโนมัติ** (รอบละ {auto_rejoin_hrs} ชม.)", True)
+            await do_rejoin(channel, "✅ บังคับรีจอยอัตโนมัติสำเร็จ",
+                            f"ถึงเวลาบังคับรีจอยอัตโนมัติ ({auto_rejoin_hrs} ชม.)", force=True)
+            return
+
+        if STATE["fail_count"] and now - STATE["game_start_time"] > 180:
+            STATE["fail_count"] = 0
+
+        if now - STATE["last_ram_clear"] >= max(0.1, float(cfg_get(cfg, 'clear_ram_hours'))) * 3600:
+            await abatch_root({"ram": "sync && echo 3 > /proc/sys/vm/drop_caches"})
+            await asyncio.to_thread(clear_termux_junk)
+            log("เคลียร์ RAM & Termux สำเร็จ", GREEN)
+            STATE["last_ram_clear"] = now
+
+        if now - STATE["last_screenshot"] >= max(1, int(cfg_get(cfg, 'screenshot_minutes'))) * 60:
+            log("แคปหน้าจอประจำรอบ", CYAN)
+            if channel:
+                await send_bot_report(channel, "รายงานสถานะหน้าจอประจำรอบ", True)
+            STATE["last_screenshot"] = now
+
+    async def monitor_cycle(self):
+        cfg = self.cfg
+        if not self._auto_resume_if_due():
+            return
+        if _rejoin_in_progress():
+            return
+
+        channel = self.get_channel()
+
+        if await self._handle_network(channel):
+            return
+
+        want_ui, want_screen, key_on = self._plan_checks()
+
+        probe = await abatch_root(_build_health_commands(cfg, want_ui), timeout=20)
+        touch_heartbeat()
+        if not await self._check_probe(probe, channel):
+            return
+
+        await self._wake_if_asleep(probe)
+
+        healthy, reason = analyze_probe(cfg, probe)
+        if healthy:
+            healthy, reason = analyze_stall(cfg, probe)
+
+        healthy, reason, screen_checked, key_screen = await self._screen_step(healthy, reason, want_screen)
+
+        if key_on:
+            key_seen = key_screen or key_panel_in_ui(probe.get("ui_xml", ""))
+            await handle_key_panel(channel, key_seen, can_clear=screen_checked)
+            touch_heartbeat()
+
+        # ตรวจว่าทั้งเครื่องค้างไหม (ก่อนตัดสินใจ Rejoin เพราะ Rejoin ช่วยอะไรไม่ได้ถ้าเครื่องค้าง)
+        if await check_phone_freeze(channel, cfg):
+            return
+
+        if not healthy:
+            await self._handle_unhealthy(channel, reason)
+            return
+
+        await self._periodic_tasks(channel, time.time())
+
+    # ---------- ลูปเบื้องหลัง ----------
+
+    async def _monitor_loop_body(self):
+        touch_heartbeat()
+        try:
+            if self.bot:
+                await check_discord_health(self.bot, self.get_channel())
+            await asyncio.wait_for(self.monitor_cycle(), timeout=MONITOR_CYCLE_TIMEOUT)
+            STATE["loop_restarts"] = 0
+        except Exception as e:
+            STATE["loop_restarts"] += 1
+            n = STATE["loop_restarts"]
+            logger.error("monitor loop error:\n%s", traceback.format_exc())
+            log(f"🔥 ข้อผิดพลาดในลูป ({n}/{MAX_LOOP_RESTARTS}): {e!r}", RED, force_redraw=True)
+            if n == MAX_LOOP_RESTARTS:
+                channel = self.get_channel()
+                if channel:
+                    await send_bot_report(channel, f"🚨 **ลูปเฝ้าจอผิดพลาดติดกัน {n} ครั้ง:** `{e!r}`")
+            await self.hb_sleep(min(60, 5 * n))
+        touch_heartbeat()
+
+    async def _watchdog_body(self):
+        flush_dashboard()
+        if STATE.get("paused") or STATE.get("last_heartbeat", 0) == 0:
+            return
+        if _rejoin_in_progress():
+            if time.time() - STATE.get("rejoin_started", 0) < 600:
+                return
+        elapsed = time.time() - STATE["last_heartbeat"]
+        limit = max(WATCHDOG_TIMEOUT, int(cfg_get(self.cfg, 'check_interval')) * 4)
+        if elapsed > limit and not STATE.get("bot_unresponsive"):
+            STATE["bot_unresponsive"] = True
+            log(f"🚨 บอทไม่ตอบสนองมานาน {int(elapsed)} วินาที!", RED, force_redraw=True)
+            channel = self.get_channel()
+            if channel:
+                await send_bot_report(channel, f"🚨 **บอทไม่ตอบสนอง** (ลูปค้างนาน {int(elapsed)} วินาที) — กำลังรีสตาร์ทลูป")
+            try:
+                self.game_monitor_loop.restart()
+            except Exception as e:
+                logger.warning(f"restart loop ไม่สำเร็จ: {e!r}")
+
+    async def _dash_refresh_body(self):
+        if DASHBOARD_ACTIVE:
+            _DASH_DIRTY[0] = False
+            _LAST_DASH_RENDER[0] = time.time()
+            print_bot_dashboard()
+
+    async def start_services(self, channel):
+        touch_heartbeat()
+        if not self.game_monitor_loop.is_running():
+            self.game_monitor_loop.start()
+        if not self.bot_watchdog.is_running():
+            self.bot_watchdog.start()
+        if not self.dash_refresh.is_running():
+            self.dash_refresh.start()
+
+        init_probe = await abatch_root(_build_health_commands(self.cfg, False), timeout=15)
+        fg_ok, _ = _is_roblox_foreground(init_probe)
+        if not init_probe.get("pidof", "").strip() or not fg_ok:
+            log("เปิดเกมเข้าแมพครั้งแรก...", CYAN, force_redraw=True)
+            spawn(do_rejoin(channel, "✅ เข้าแมพครั้งแรกเรียบร้อย", "เริ่มระบบครั้งแรก", force=True))
+
+    # ---------- Discord events ----------
+
+    def _register_events(self):
+        bot = self.bot
+        monitor = self
+
+        @bot.event
+        async def on_disconnect():
+            if STATE.get("discord_offline_since", 0) == 0:
+                STATE["discord_offline_since"] = time.time()
+                log("🔌 Discord หลุด (event)", RED, force_redraw=True)
+
+        @bot.event
+        async def on_resumed():
+            log("🔌 Discord resume สำเร็จ", GREEN)
+            await handle_discord_back(monitor.get_channel())
+
+        @bot.event
+        async def on_ready():
+            log(f"✅ เชื่อมต่อ {bot.user.name} สำเร็จ!", GREEN, force_redraw=True)
+            if monitor.ready_once:
+                await handle_discord_back(monitor.get_channel())
+                return
+            monitor.ready_once = True
+
+            if STATE["lock"] is None:
+                STATE["lock"] = asyncio.Lock()
+            bot.add_view(ControlView(sync_buttons=False))
+
+            DISCORD_LINK["loop"] = asyncio.get_running_loop()
+            DISCORD_LINK["get_channel"] = monitor.get_channel
+
+            channel = monitor.get_channel()
+            if channel:
+                await send_bot_report(channel, "🟢 เริ่มเดินระบบเฝ้าจอ Auto Rejoin แล้ว!")
+            else:
+                log("⚠️ หา Channel ไม่เจอ", RED)
+
+            await monitor.start_services(channel)
+
+    # ---------- รันจริง ----------
+
+    def _run_discord(self):
+        """คืน False ถ้า Token ผิด"""
+        global DASHBOARD_ACTIVE
+        try:
+            self.bot.run(self.cfg['bot_token'], log_handler=None)
+        except discord.LoginFailure:
+            DASHBOARD_ACTIVE = False
+            fix_tty()
+            ui_err("Bot Token ไม่ถูกต้อง!")
+            time.sleep(2)
+            return False
+        except KeyboardInterrupt:
+            pass
+        finally:
+            DISCORD_LINK["loop"] = None
+            DISCORD_LINK["get_channel"] = None
+        return True
+
+    def _run_standalone(self):
+        async def standalone_main():
+            if STATE["lock"] is None:
+                STATE["lock"] = asyncio.Lock()
+            log("✅ เริ่มโหมดไม่ใช้ Discord (เฝ้าจอ/Rejoin อย่างเดียว)", GREEN, force_redraw=True)
+            await self.start_services(None)
+            await asyncio.Event().wait()
+
+        try:
+            asyncio.run(standalone_main())
+        except KeyboardInterrupt:
+            pass
+
+    def run(self):
+        global DASHBOARD_ACTIVE
+        _DASH_FIRST[0] = True
+        DASHBOARD_ACTIVE = True
+        print_bot_dashboard()
+
+        login_ok = self._run_discord() if self.bot else (self._run_standalone() or True)
+
+        DASHBOARD_ACTIVE = False
+        fix_tty()
+        try:
+            subprocess.run(["termux-wake-unlock"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+        if not login_ok:
+            return
+        add_history("Bot Stop", "ปิดระบบ")
+        _out("", f"  {C_WARN}■ ปิดบอทแล้ว (Offline){RESET}")
+        ans = ask("บังคับปิด Roblox ด้วยไหม?", " (y/n)").lower()
+        if ans == 'y':
+            run_root_text(f"am force-stop {PACKAGE_NAME}")
+        time.sleep(1)
+
+def _menu_3_start_bot_impl(cfg):
     ui_screen("เริ่มระบบเฝ้าจอ", "ตรวจความพร้อมก่อนเริ่มทำงาน")
     if not cfg['place_id']:
         ui_err("ยังไม่ได้ตั้งค่า Place ID — ไปที่เมนู 1 ก่อน")
@@ -2942,359 +3780,10 @@ def _menu_3_start_bot_impl(cfg):
     ui_ok("root พร้อมใช้งาน")
     time.sleep(1.2)
 
-    channel_id = int(cfg['channel_id']) if use_discord else 0
-
-    TIMEOUT_BIN[0] = bool(run_root_text("command -v timeout", timeout=10))
-    if cfg.get("device_tweaks", True):
-        run_root_text(
-            "dumpsys deviceidle whitelist +com.termux >/dev/null 2>&1; "
-            "settings put global settings_enable_monitor_phantom_procs false >/dev/null 2>&1; "
-            "device_config put activity_manager max_phantom_processes 2147483647 >/dev/null 2>&1; "
-            "svc power stayon true >/dev/null 2>&1; true", timeout=20)
-
-    try:
-        subprocess.run(["termux-wake-lock"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except OSError:
-        pass
-    STATE["dev_name"] = run_root_text("getprop ro.product.model") or "Android Device"
-    load_history()
-    add_history("Bot Start", "เริ่มระบบเฝ้าจอ")
-
-    now = time.time()
-    STATE.update({
-        "paused": False, "last_screenshot": now, "last_ram_clear": now,
-        "game_start_time": now, "fail_count": 0, "loop_restarts": 0,
-        "net_dropped": False, "last_rejoin_attempt": 0.0, "lock": None,
-        "last_frame_sig": None, "frozen_count": 0, "bg_count": 0,
-        "check_count": 0, "discord_offline_since": 0.0, "rejoin_per_user": {},
-        "last_heartbeat": now, "bot_unresponsive": False, "probe_fail": 0,
-        "last_successful_rejoin": 0.0, "last_auto_rejoin": now,
-        "auto_paused": False, "auto_paused_at": 0.0, "rejoin_started": 0.0,
-        "key_hits": 0, "key_active": False, "key_since": 0.0, "last_key_alert": 0.0,
-        "key_msgs": [], "hang_count": 0, "cpu_last": None,
-        "phone_freeze_hits": 0, "phone_test_at": 0.0, "phone_alert_at": 0.0, "cap_fail": 0,
-        "mode_discord": use_discord, "session_start": now,
-    })
-    reset_dash_state()
-    _NET_CACHE_UNTIL[0] = 0.0
-
-    _DASH_FIRST[0] = True
-    DASHBOARD_ACTIVE = True
-    print_bot_dashboard()
-
-    bot = None
-    if use_discord:
-        intents = discord.Intents.default()
-        bot = commands.Bot(command_prefix="!", intents=intents)
-    ready_once = {"done": False}
-
-    def get_channel():
-        return bot.get_channel(channel_id) if bot else None
-
-    async def hb_sleep(seconds):
-        end = time.time() + seconds
-        while time.time() < end:
-            if STATE["paused"]:
-                return
-            touch_heartbeat()
-            await asyncio.sleep(min(5, max(0.1, end - time.time())))
-
-    async def monitor_cycle():
-        if STATE["paused"]:
-            if STATE.get("auto_paused") and time.time() - STATE.get("auto_paused_at", 0) >= FATAL_RETRY_SECONDS:
-                STATE.update({"paused": False, "auto_paused": False, "fail_count": 0})
-                add_history("Auto Resume", "ลองใหม่หลังหยุดอัตโนมัติ (เผื่ออัปเดตแล้ว)")
-                log("▶️ ลองเดินระบบต่ออัตโนมัติ", YELLOW, force_redraw=True)
-            else:
-                return
-        if _rejoin_in_progress():
-            return
-
-        channel = get_channel()
-
-        if not await check_internet():
-            if not STATE["net_dropped"]:
-                add_history("Net Drop", "ตรวจพบเน็ตหลุด")
-            STATE["net_dropped"] = True
-            log("⚠️ เน็ตหลุด! รอสัญญาณ...", RED, force_redraw=True)
-            return
-
-        if STATE.get("net_dropped"):
-            STATE["net_dropped"] = False
-            add_history("Net Restore", "เน็ตกลับมาเชื่อมต่อ")
-            log("🌐 เน็ตกลับมา! Rejoin...", YELLOW, force_redraw=True)
-            if channel:
-                await send_bot_report(channel, "🌐 **เน็ตกลับมาแล้ว!** Rejoin...", True)
-            await do_rejoin(channel, "✅ Rejoin หลังเน็ตหลุดสำเร็จ", "เน็ตกลับมาเชื่อมต่อ", force=True)
-            return
-
-        STATE["check_count"] = STATE.get("check_count", 0) + 1
-        cycle = STATE["check_count"]
-        ui_n = max(1, int(cfg.get("ui_check_every_n", 4)))
-        screen_n = max(1, int(cfg.get("screen_check_every_n", 2)))
-        key_on = bool(cfg.get("key_alert_enabled", True))
-        suspicious = (STATE.get("frozen_count", 0) > 0 or STATE.get("hang_count", 0) > 0
-                      or STATE.get("bg_count", 0) > 0 or STATE.get("key_hits", 0) > 0)
-        want_ui = suspicious or (cycle % ui_n == 0)
-        want_screen = (cycle % screen_n == 0) or (key_on and STATE.get("key_hits", 0) > 0)
-
-        probe = await abatch_root(_build_health_commands(cfg, want_ui), timeout=20)
-        touch_heartbeat()
-
-        if not probe_ok(probe):
-            STATE["probe_fail"] += 1
-            log(f"⚠️ ติดต่อ root ไม่ได้ ({STATE['probe_fail']}) ข้ามรอบตรวจ", YELLOW)
-            if STATE["probe_fail"] == PROBE_FAIL_ALERT and channel:
-                await send_bot_report(channel, "🔒 **ติดต่อ root (su) ไม่ได้ต่อเนื่อง** ระบบจึงข้ามการตรวจ/Rejoin")
-            return
-        STATE["probe_fail"] = 0
-
-        wake = probe.get("wake", "")
-        if "Asleep" in wake or "Dozing" in wake:
-            log("📴 จอดับ/เครื่องหลับ → ปลุกเครื่อง", YELLOW)
-            await aroot("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard 2>/dev/null; true")
-
-        healthy, reason = analyze_probe(cfg, probe)
-        if healthy:
-            healthy, reason = analyze_stall(cfg, probe)
-
-        screen_checked = False
-        key_screen = False
-        if want_screen:
-            dialog, sig, key_screen = await asyncio.to_thread(inspect_screen)
-            screen_checked = True
-            STATE["cap_fail"] = 0 if sig else STATE.get("cap_fail", 0) + 1
-            if healthy and dialog:
-                healthy, reason = False, "ตรวจพบกล่อง Disconnected บนหน้าจอ"
-            else:
-                update_frozen_state(sig)
-            touch_heartbeat()
-
-        if key_on:
-            key_seen = key_screen or key_panel_in_ui(probe.get("ui_xml", ""))
-            await handle_key_panel(channel, key_seen, can_clear=screen_checked)
-            touch_heartbeat()
-
-        # ตรวจว่าทั้งเครื่องค้างไหม (ก่อนตัดสินใจ Rejoin เพราะ Rejoin ช่วยอะไรไม่ได้ถ้าเครื่องค้าง)
-        if await check_phone_freeze(channel, cfg):
-            return
-
-        now = time.time()
-
-        if not healthy:
-            log(f"⚠️ {reason}", RED, force_redraw=True)
-
-            if reason == REASON_LOBBY:
-                await hb_sleep(8)
-                p2 = await abatch_root(_build_health_commands(cfg, True), timeout=20)
-                if not probe_ok(p2) or analyze_probe(cfg, p2)[1] != REASON_LOBBY:
-                    log("ไม่ยืนยันอาการหลุดมาหน้าเมนู ข้ามรอบนี้", YELLOW)
-                    return
-
-            if reason in FATAL_REASONS:
-                for _ in range(FATAL_CONFIRM - 1):
-                    await hb_sleep(20)
-                    p2 = await abatch_root(_build_health_commands(cfg, True), timeout=20)
-                    r2 = analyze_probe(cfg, p2)[1] if probe_ok(p2) else None
-                    if r2 != reason:
-                        log("ไม่ยืนยันอาการ 'ต้องอัปเดต' (น่าจะเป็นป๊อปอัปชั่วคราว) ข้ามรอบนี้", YELLOW)
-                        return
-                STATE["paused"] = True
-                STATE["auto_paused"] = True
-                STATE["auto_paused_at"] = time.time()
-                await aroot(f"am force-stop {PACKAGE_NAME}")
-                add_history("Auto Pause", f"ต้องอัปเดต: {reason}")
-                if channel:
-                    await send_bot_report(
-                        channel,
-                        f"🚨 **หยุดอัตโนมัติ:** {reason}\n👉 *อัปเดตแอปแล้วกด ▶️ Resume "
-                        f"(หรือรอ — บอทจะลองใหม่เองใน {FATAL_RETRY_SECONDS // 60} นาที)*", True)
-                return
-
-            STATE["fail_count"] += 1
-            fails = STATE["fail_count"]
-            delay = min(30 * (fails - 1), 300)
-            msg = f"⚠️ **ปัญหา:** {reason}\n🔄 Rejoin ครั้งที่ {fails}"
-            if delay:
-                msg += f" (รอ {delay}s)"
-            if fails >= MAX_FAILS_ALERT:
-                msg += "\n🚨 **Rejoin หลายครั้งติด!** ตรวจสอบเครื่อง/ไอดี"
-            if channel:
-                await send_bot_report(channel, msg, True)
-            if delay:
-                await hb_sleep(delay)
-                if STATE["paused"]:
-                    return
-            await do_rejoin(channel, "✅ **Rejoin สำเร็จ**", f"ตรวจพบปัญหา: {reason}")
-            return
-
-        auto_rejoin_hrs = float(cfg.get('auto_rejoin_hours', 0.0))
-        if auto_rejoin_hrs > 0 and now - STATE.get("last_auto_rejoin", 0) >= auto_rejoin_hrs * 3600:
-            log(f"⏰ ถึงเวลาบังคับรีจอยอัตโนมัติ (รอบละ {auto_rejoin_hrs} ชม.)", YELLOW, force_redraw=True)
-            add_history("Auto Rejoin", f"รอบ {auto_rejoin_hrs} ชม.")
-            if channel:
-                await send_bot_report(channel, f"⏰ **ถึงเวลาบังคับรีจอยอัตโนมัติ** (รอบละ {auto_rejoin_hrs} ชม.)", True)
-            await do_rejoin(channel, "✅ บังคับรีจอยอัตโนมัติสำเร็จ",
-                            f"ถึงเวลาบังคับรีจอยอัตโนมัติ ({auto_rejoin_hrs} ชม.)", force=True)
-            return
-
-        if STATE["fail_count"] and now - STATE["game_start_time"] > 180:
-            STATE["fail_count"] = 0
-
-        if now - STATE["last_ram_clear"] >= max(0.1, float(cfg.get('clear_ram_hours', 1))) * 3600:
-            await abatch_root({"ram": "sync && echo 3 > /proc/sys/vm/drop_caches"})
-            await asyncio.to_thread(clear_termux_junk)
-            log("เคลียร์ RAM & Termux สำเร็จ", GREEN)
-            STATE["last_ram_clear"] = now
-
-        if now - STATE["last_screenshot"] >= max(1, int(cfg['screenshot_minutes'])) * 60:
-            log("แคปหน้าจอประจำรอบ", CYAN)
-            if channel:
-                await send_bot_report(channel, "รายงานสถานะหน้าจอประจำรอบ", True)
-            STATE["last_screenshot"] = now
-
-    @tasks.loop(seconds=max(5, int(cfg['check_interval'])))
-    async def game_monitor_loop():
-        touch_heartbeat()
-        try:
-            if bot:
-                await check_discord_health(bot, get_channel())
-            await asyncio.wait_for(monitor_cycle(), timeout=MONITOR_CYCLE_TIMEOUT)
-            STATE["loop_restarts"] = 0
-        except Exception as e:
-            STATE["loop_restarts"] += 1
-            n = STATE["loop_restarts"]
-            logger.error("monitor loop error:\n%s", traceback.format_exc())
-            log(f"🔥 ข้อผิดพลาดในลูป ({n}/{MAX_LOOP_RESTARTS}): {e!r}", RED, force_redraw=True)
-            if n == MAX_LOOP_RESTARTS:
-                channel = get_channel()
-                if channel:
-                    await send_bot_report(channel, f"🚨 **ลูปเฝ้าจอผิดพลาดติดกัน {n} ครั้ง:** `{e!r}`")
-            await hb_sleep(min(60, 5 * n))
-        touch_heartbeat()
-
-    @tasks.loop(seconds=WATCHDOG_INTERVAL)
-    async def bot_watchdog():
-        flush_dashboard()
-        if STATE.get("paused") or STATE.get("last_heartbeat", 0) == 0:
-            return
-        if _rejoin_in_progress():
-            if time.time() - STATE.get("rejoin_started", 0) < 600:
-                return
-        elapsed = time.time() - STATE["last_heartbeat"]
-        limit = max(WATCHDOG_TIMEOUT, int(cfg['check_interval']) * 4)
-        if elapsed > limit and not STATE.get("bot_unresponsive"):
-            STATE["bot_unresponsive"] = True
-            log(f"🚨 บอทไม่ตอบสนองมานาน {int(elapsed)} วินาที!", RED, force_redraw=True)
-            channel = get_channel()
-            if channel:
-                await send_bot_report(channel, f"🚨 **บอทไม่ตอบสนอง** (ลูปค้างนาน {int(elapsed)} วินาที) — กำลังรีสตาร์ทลูป")
-            try:
-                game_monitor_loop.restart()
-            except Exception as e:
-                logger.warning(f"restart loop ไม่สำเร็จ: {e!r}")
-
-    async def wait_ready():
-        if bot:
-            await bot.wait_until_ready()
-
-    @game_monitor_loop.before_loop
-    async def before_game_monitor():
-        await wait_ready()
-
-    @bot_watchdog.before_loop
-    async def before_watchdog():
-        await wait_ready()
-
-    @tasks.loop(seconds=3)
-    async def dash_refresh():
-        if DASHBOARD_ACTIVE:
-            _DASH_DIRTY[0] = False
-            _LAST_DASH_RENDER[0] = time.time()
-            print_bot_dashboard()
-
-    async def start_services(channel):
-        touch_heartbeat()
-        if not game_monitor_loop.is_running():
-            game_monitor_loop.start()
-        if not bot_watchdog.is_running():
-            bot_watchdog.start()
-        if not dash_refresh.is_running():
-            dash_refresh.start()
-
-        init_probe = await abatch_root(_build_health_commands(cfg, False), timeout=15)
-        fg_ok, _ = _is_roblox_foreground(init_probe)
-        if not init_probe.get("pidof", "").strip() or not fg_ok:
-            log("เปิดเกมเข้าแมพครั้งแรก...", CYAN, force_redraw=True)
-            spawn(do_rejoin(channel, "✅ เข้าแมพครั้งแรกเรียบร้อย", "เริ่มระบบครั้งแรก", force=True))
-
-    if bot:
-        @bot.event
-        async def on_disconnect():
-            if STATE.get("discord_offline_since", 0) == 0:
-                STATE["discord_offline_since"] = time.time()
-                log("🔌 Discord หลุด (event)", RED, force_redraw=True)
-
-        @bot.event
-        async def on_resumed():
-            log("🔌 Discord resume สำเร็จ", GREEN)
-            await handle_discord_back(get_channel())
-
-        @bot.event
-        async def on_ready():
-            log(f"✅ เชื่อมต่อ {bot.user.name} สำเร็จ!", GREEN, force_redraw=True)
-            if ready_once["done"]:
-                await handle_discord_back(get_channel())
-                return
-            ready_once["done"] = True
-
-            if STATE["lock"] is None:
-                STATE["lock"] = asyncio.Lock()
-            bot.add_view(ControlView(sync_buttons=False))
-
-            channel = get_channel()
-            if channel:
-                await send_bot_report(channel, "🟢 เริ่มเดินระบบเฝ้าจอ Auto Rejoin แล้ว!")
-            else:
-                log("⚠️ หา Channel ไม่เจอ", RED)
-
-            await start_services(channel)
-
-        try:
-            bot.run(cfg['bot_token'], log_handler=None)
-        except discord.LoginFailure:
-            DASHBOARD_ACTIVE = False
-            fix_tty()
-            ui_err("Bot Token ไม่ถูกต้อง!")
-            time.sleep(2)
-            return
-        except KeyboardInterrupt:
-            pass
-    else:
-        async def standalone_main():
-            if STATE["lock"] is None:
-                STATE["lock"] = asyncio.Lock()
-            log("✅ เริ่มโหมดไม่ใช้ Discord (เฝ้าจอ/Rejoin อย่างเดียว)", GREEN, force_redraw=True)
-            await start_services(None)
-            await asyncio.Event().wait()
-
-        try:
-            asyncio.run(standalone_main())
-        except KeyboardInterrupt:
-            pass
-
-    DASHBOARD_ACTIVE = False
-    fix_tty()
-    try:
-        subprocess.run(["termux-wake-unlock"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except OSError:
-        pass
-    add_history("Bot Stop", "ปิดระบบ")
-    _out("", f"  {C_WARN}■ ปิดบอทแล้ว (Offline){RESET}")
-    ans = ask("บังคับปิด Roblox ด้วยไหม?", " (y/n)").lower()
-    if ans == 'y':
-        run_root_text(f"am force-stop {PACKAGE_NAME}")
-    time.sleep(1)
+    monitor = Monitor(cfg, use_discord)
+    monitor.prepare_environment()
+    monitor.reset_state()
+    monitor.run()
 
 def wait_device_ready(timeout=180):
     ui_info(f"รอ root พร้อมใช้งาน (สูงสุด {timeout} วินาที)...")
@@ -3325,6 +3814,8 @@ def main():
     if "--log" in sys.argv:
         show_log(80)
         return
+    if "--send" in sys.argv:
+        sys.exit(_cli_send(sys.argv))
     service = "--service" in sys.argv
     if service:
         HEADLESS[0] = True
@@ -3351,7 +3842,7 @@ def main():
     try:
         while True:
             print_ui(CFG)
-            choice = ask("เลือกเมนู", " [0-8]")
+            choice = ask("เลือกเมนู", " [0-9]")
             if choice == "1":
                 menu_1_set_map(CFG)
             elif choice == "2":
@@ -3363,11 +3854,13 @@ def main():
             elif choice == "5":
                 menu_5_log()
             elif choice == "6":
-                menu_9_phone_freeze(CFG)
+                menu_6_phone_freeze(CFG)
             elif choice == "7":
-                menu_8_storage()
+                menu_7_storage()
             elif choice == "8":
-                menu_6_reboot()
+                menu_8_reboot()
+            elif choice == "9":
+                menu_9_send_message(CFG)
             elif choice == "0":
                 sys.exit(0)
             elif choice:
