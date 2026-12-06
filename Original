@@ -20,6 +20,8 @@ import traceback
 import unicodedata
 import signal
 import fcntl
+import urllib.error
+import urllib.request
 from html import unescape as html_unescape
 from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
@@ -46,6 +48,7 @@ RED = "\033[91m"
 RESET = "\033[0m"
 
 APP_DIR_NAME = "RobloxBotData"
+DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/alohafree07-pixel/Origina/refs/heads/main/Original"
 
 def _script_dir():
     try:
@@ -211,6 +214,8 @@ DEFAULT_CONFIG = {
     "phone_freeze_checks": 3,
     "phone_freeze_reboot": True,
     "phone_freeze_max_reboots": 2,
+    "auto_update": True,
+    "update_url": "",
 }
 
 def cfg_get(cfg, key):
@@ -850,12 +855,16 @@ def load_config():
     cfg["allowed_users"] = _clean_user_ids(cfg.get("allowed_users"))
     cfg["use_discord"] = bool(cfg.get("use_discord", True))
 
-    tok = load_secrets().get("bot_token")
+    secrets = load_secrets()
+    cfg["update_url"] = (str(secrets.get("update_url") or "").strip()
+                         if "update_url" in secrets else DEFAULT_UPDATE_URL)
+    tok = secrets.get("bot_token")
     if isinstance(tok, str) and tok.strip():
         cfg["bot_token"] = tok.strip()
     elif cfg.get("bot_token"):
         try:
-            if save_secrets({"bot_token": cfg["bot_token"]}):
+            secrets["bot_token"] = cfg["bot_token"]
+            if save_secrets(secrets):
                 save_config(cfg)
                 logger.info("ย้าย Bot Token ไปไฟล์ส่วนตัวแล้ว (ลบออกจาก config.json)")
         except Exception as e:
@@ -863,8 +872,11 @@ def load_config():
     return cfg
 
 def save_config(cfg):
-    stored = {k: v for k, v in cfg.items() if k != "bot_token"}
-    if save_secrets({"bot_token": cfg.get("bot_token", "")}):
+    stored = {k: v for k, v in cfg.items() if k not in ("bot_token", "update_url")}
+    secrets = load_secrets()
+    secrets["bot_token"] = cfg.get("bot_token", "")
+    secrets["update_url"] = str(cfg.get("update_url", "") or "").strip()
+    if save_secrets(secrets):
         atomic_write_json(CONFIG_FILE, stored, private=True, indent=4)
     else:
         atomic_write_json(CONFIG_FILE, cfg, private=True, indent=4)
@@ -3668,6 +3680,7 @@ class Monitor:
                 await check_discord_health(self.bot, self.get_channel())
             await asyncio.wait_for(self.monitor_cycle(), timeout=MONITOR_CYCLE_TIMEOUT)
             STATE["loop_restarts"] = 0
+            mark_healthy()
         except Exception as e:
             STATE["loop_restarts"] += 1
             n = STATE["loop_restarts"]
@@ -3861,24 +3874,243 @@ def _boot_script_text():
     prefix = os.environ.get("PREFIX") or "/data/data/com.termux/files/usr"
     py = shlex.quote(sys.executable or os.path.join(prefix, "bin", "python"))
     script = _bot_script_path()
-    sq, dq, lq = shlex.quote(script), shlex.quote(os.path.dirname(script)), shlex.quote(BOOT_LOG)
-    return (
-        f"#!{prefix}/bin/sh\n"
-        f"{BOOT_MARK}\n"
-        'export PATH="$PATH:/system/bin:/system/xbin:/sbin"\n'
-        "termux-wake-lock\n"
-        f"cd {dq} || exit 1\n"
-        f"LOG={lq}\n"
-        "while true; do\n"
-        '  if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 262144 ]; then : > "$LOG"; fi\n'
-        '  echo "[$(date \'+%F %T\')] start" >> "$LOG"\n'
-        f'  {py} {sq} --service >> "$LOG" 2>&1\n'
-        "  rc=$?\n"
-        '  echo "[$(date \'+%F %T\')] exit rc=$rc" >> "$LOG"\n'
-        '  [ "$rc" -eq 0 ] && break\n'
-        "  sleep 30\n"
-        "done\n"
-    )
+    q = shlex.quote
+    return f"""#!{prefix}/bin/sh
+{BOOT_MARK}
+export PATH="$PATH:/system/bin:/system/xbin:/sbin"
+termux-wake-lock
+cd {q(os.path.dirname(script))} || exit 1
+LOG={q(BOOT_LOG)}
+OK={q(UPDATE_OK_MARK)}
+PY={py}
+BOT={q(script)}
+stamp() {{ echo "[$(date '+%F %T')] $1" >> "$LOG"; }}
+while true; do
+  if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 262144 ]; then : > "$LOG"; fi
+  stamp "self-update"
+  "$PY" "$BOT" --self-update >> "$LOG" 2>&1
+  UP=$?
+  stamp "start (update rc=$UP)"
+  T0=$(date +%s)
+  "$PY" "$BOT" --service >> "$LOG" 2>&1
+  rc=$?
+  RAN=$(( $(date +%s) - T0 ))
+  stamp "exit rc=$rc after ${{RAN}}s"
+  if [ "$rc" -ne 0 ] && [ "$UP" -eq 0 ] && [ ! -f "$OK" ] && [ "$RAN" -lt 120 ]; then
+    stamp "rollback"
+    "$PY" "$BOT" --rollback >> "$LOG" 2>&1
+  fi
+  [ "$rc" -eq 0 ] && break
+  sleep 30
+done
+"""
+
+def boot_script_current():
+    try:
+        with open(BOOT_SCRIPT, "r", encoding="utf-8") as f:
+            return f.read() == _boot_script_text()
+    except OSError:
+        return False
+
+UPDATE_OK_MARK = os.path.join(os.path.expanduser("~"), ".rb_ok")
+UPDATE_BLOCK_FILE = os.path.join(os.path.expanduser("~"), ".rb_update_blocked")
+EXIT_UPDATED = 0
+EXIT_ERROR = 1
+EXIT_NO_CHANGE = 3
+UPDATE_MAX_BYTES = 4 * 1024 * 1024
+UPDATE_MIN_BYTES = 20000
+_HEALTHY_MARKED = [False]
+
+def _sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+def _read_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+def _atomic_write_bytes(path, data):
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".tmp_upd_", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        try:
+            shutil.copymode(path, tmp)
+        except OSError:
+            os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+def mark_healthy():
+    if _HEALTHY_MARKED[0]:
+        return
+    _HEALTHY_MARKED[0] = True
+    try:
+        with open(UPDATE_OK_MARK, "w") as f:
+            f.write(str(int(time.time())))
+    except OSError:
+        pass
+
+def _download_update(url, wait_seconds):
+    req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "rbbot-updater"})
+    deadline = time.time() + max(0, wait_seconds)
+    while True:
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data = r.read(UPDATE_MAX_BYTES + 1)
+            if len(data) > UPDATE_MAX_BYTES:
+                return None, "ไฟล์ใหญ่เกินกำหนด"
+            return data, None
+        except urllib.error.HTTPError as e:
+            if 400 <= e.code < 500:
+                return None, f"HTTP {e.code}"
+            err = f"HTTP {e.code}"
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+        if time.time() >= deadline:
+            return None, err
+        time.sleep(5)
+
+def _validate_update(data):
+    if len(data) < UPDATE_MIN_BYTES:
+        return "ไฟล์เล็กผิดปกติ"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "ไม่ใช่ข้อความ UTF-8"
+    if "def main():" not in text or "--service" not in text or "if __name__" not in text:
+        return "ไม่ใช่ไฟล์บอทที่ถูกต้อง"
+    if "--self-update" not in text or "--rollback" not in text:
+        return "ไฟล์ใหม่ไม่มีระบบอัปเดต/ย้อนกลับ (กันอัปเดตทับจนเสียระบบอัปเดต)"
+    try:
+        compile(text, "bot.py", "exec")
+    except SyntaxError as e:
+        return f"ไวยากรณ์ผิด (บรรทัด {e.lineno})"
+    return None
+
+def check_update_url(url):
+    if not str(url).lower().startswith("https://") or any(c.isspace() for c in str(url)):
+        return False, "URL ต้องขึ้นต้นด้วย https:// และห้ามมีช่องว่าง"
+    data, err = _download_update(url, 0)
+    if data is None:
+        return False, f"ดาวน์โหลดไม่ได้: {err}"
+    problem = _validate_update(data)
+    if problem:
+        return False, f"ไฟล์ใช้ไม่ได้: {problem}"
+    return True, f"ใช้ได้ ({len(data) // 1024} KB, id {_sha256(data)[:8]})"
+
+def self_update(cfg, wait_seconds=90):
+    if not cfg_get(cfg, "auto_update"):
+        return EXIT_NO_CHANGE, "ปิดอัปเดตอัตโนมัติอยู่"
+    url = str(cfg.get("update_url", "") or "").strip()
+    if not url:
+        return EXIT_NO_CHANGE, "ยังไม่ได้ตั้ง URL อัปเดต"
+    if not url.lower().startswith("https://"):
+        return EXIT_ERROR, "URL อัปเดตต้องเป็น https://"
+    path = _bot_script_path()
+    current = _read_bytes(path)
+    data, err = _download_update(url, wait_seconds)
+    if data is None:
+        return EXIT_ERROR, f"ดาวน์โหลดอัปเดตไม่สำเร็จ: {err}"
+    problem = _validate_update(data)
+    if problem:
+        return EXIT_ERROR, f"ไฟล์อัปเดตใช้ไม่ได้: {problem}"
+    new_id = _sha256(data)
+    old_id = _sha256(current) if current is not None else ""
+    if new_id == old_id:
+        return EXIT_NO_CHANGE, f"เป็นเวอร์ชันล่าสุดแล้ว ({new_id[:8]})"
+    blocked = (_read_bytes(UPDATE_BLOCK_FILE) or b"").decode("utf-8", errors="ignore").strip()
+    if blocked == new_id:
+        return EXIT_NO_CHANGE, f"เวอร์ชัน {new_id[:8]} เคยทำให้บอทล้มและถูกย้อนกลับ — ข้าม"
+    try:
+        if current is not None:
+            _atomic_write_bytes(path + ".prev", current)
+        _atomic_write_bytes(path, data)
+    except OSError as e:
+        return EXIT_ERROR, f"เขียนไฟล์อัปเดตไม่สำเร็จ: {e}"
+    try:
+        os.remove(UPDATE_OK_MARK)
+    except OSError:
+        pass
+    return EXIT_UPDATED, f"อัปเดตบอทแล้ว {old_id[:8] or '-'} → {new_id[:8]}"
+
+def rollback_update():
+    path = _bot_script_path()
+    old = _read_bytes(path + ".prev")
+    if old is None:
+        return False, "ไม่มีไฟล์สำรองเวอร์ชันก่อนหน้า"
+    bad = _read_bytes(path)
+    try:
+        if bad is not None:
+            _atomic_write_bytes(UPDATE_BLOCK_FILE, _sha256(bad).encode("ascii"))
+        _atomic_write_bytes(path, old)
+    except OSError as e:
+        return False, f"ย้อนกลับไม่สำเร็จ: {e}"
+    return True, f"ย้อนกลับเป็นเวอร์ชันก่อนหน้า ({_sha256(old)[:8]}) และบล็อกเวอร์ชันที่ล้ม ({_sha256(bad)[:8] if bad else '-'})"
+
+def _notify_update(cfg, text):
+    try:
+        if discord_configured(cfg):
+            send_message_standalone(cfg, text, False)
+    except Exception:
+        pass
+
+def wait_storage_ready(timeout=120):
+    end = time.time() + timeout
+    while not STORAGE["ok"] and time.time() < end:
+        init_storage()
+        setup_log_handler()
+        if STORAGE["ok"]:
+            break
+        time.sleep(5)
+    return STORAGE["ok"]
+
+def _cli_self_update():
+    wait_storage_ready(120)
+    cfg = load_config()
+    code, info = self_update(cfg)
+    print(info)
+    if code == EXIT_UPDATED:
+        _notify_update(cfg, f"🔄 {info}")
+    return code
+
+def _cli_rollback():
+    wait_storage_ready(30)
+    cfg = load_config()
+    ok, info = rollback_update()
+    print(info)
+    if ok:
+        _notify_update(cfg, f"⏪ {info}")
+    return 0 if ok else 1
+
+def menu_b_update_settings():
+    cur = CFG.get("update_url") or ""
+    on = cfg_get(CFG, "auto_update")
+    ui_info(f"อัปเดตอัตโนมัติ: {'เปิด' if on else 'ปิด'} | URL: {trim_visible(cur, 40) if cur else 'ยังไม่ตั้ง'}")
+    ui_warn("ใครคุม URL นี้ = คุมบอทที่มีสิทธิ์ root ใช้ลิงก์จากที่ที่คุณคุมเองเท่านั้น (เช่น repo ส่วนตัวของคุณ)")
+    url = ask("URL ไฟล์ bot.py แบบ raw (https)", " (Enter = คงเดิม / - = ลบ)")
+    if url == "-":
+        CFG["update_url"] = ""
+    elif url:
+        ok, info = check_update_url(url)
+        if ok:
+            CFG["update_url"] = url
+            ui_ok(f"บันทึก URL แล้ว — {info}")
+        else:
+            ui_err(info)
+    v = ask("เปิดอัปเดตอัตโนมัติทุกครั้งที่บูตไหม", " (y/n / Enter = คงเดิม)").lower()
+    if v in ("y", "n"):
+        CFG["auto_update"] = (v == "y")
+    save_config(CFG)
+    ui_ok("บันทึกเรียบร้อย")
 
 def termux_boot_app_installed():
     return "package:com.termux.boot" in run_root_text("pm list packages com.termux.boot", timeout=10)
@@ -3938,6 +4170,8 @@ def menu_b_boot():
         ui_info("เพื่อให้สั่งหยุดบูตอัตโนมัติจาก Discord ได้เสมอ (ปุ่ม 🛑 หยุด Boot)")
         pause_enter()
         return
+    if ask("ตั้งค่าอัปเดตอัตโนมัติตอนบูตไหม", " (y/n)").lower() == "y":
+        menu_b_update_settings()
     app = termux_boot_app_installed()
     inst = boot_script_installed()
     if app:
@@ -3947,6 +4181,11 @@ def menu_b_boot():
                 "แล้วเปิดแอปนั้นค้างไว้ 1 ครั้ง")
     if inst:
         ui_ok(f"สคริปต์บูต: ติดตั้งแล้ว ({BOOT_SCRIPT})")
+        if not boot_script_current():
+            ui_warn("สคริปต์บูตเป็นเวอร์ชันเก่า (ยังไม่มีระบบอัปเดต/ย้อนกลับ) — ติดตั้งใหม่เพื่อใช้ฟีเจอร์ล่าสุด")
+            if ask("ติดตั้งสคริปต์บูตใหม่ทับไหม", " (y/n)").lower() == "y":
+                ok, info = install_boot_script()
+                (ui_ok if ok else ui_err)(info)
         if ask("ถอนการติดตั้งสคริปต์บูตไหม", " (y/n)").lower() == "y":
             ok, info = remove_boot_script()
             (ui_ok if ok else ui_err)(info)
@@ -4011,6 +4250,10 @@ def main():
         return
     if "--send" in sys.argv:
         sys.exit(_cli_send(sys.argv))
+    if "--self-update" in sys.argv:
+        sys.exit(_cli_self_update())
+    if "--rollback" in sys.argv:
+        sys.exit(_cli_rollback())
     if "--install-boot" in sys.argv:
         ok, info = install_boot_script()
         print(("OK: " if ok else "ERROR: ") + info)
