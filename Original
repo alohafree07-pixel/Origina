@@ -1864,7 +1864,7 @@ def print_ui(cfg):
         _menu_item("7", "ดูที่เก็บไฟล์ข้อมูล"),
         _menu_item("8", "รีสตาร์ตมือถือ"),
         _menu_item("9", "ส่งข้อความไป Discord", hint="ผ่านบอท"),
-        _menu_item("B", "เริ่มอัตโนมัติตอนเปิดเครื่อง", hint="Termux:Boot"),
+        _menu_item("B", "เริ่มอัตโนมัติตอนเปิดเครื่อง", hint="Termux:Boot" if dc else "ต้องตั้ง Discord ก่อน"),
         _menu_item("0", "ออกจากโปรแกรม", C_DIM),
         b_bot(),
         "",
@@ -2976,6 +2976,53 @@ class ConfirmActionView(discord.ui.View):
         self.stop()
         await interaction.response.edit_message(content="ยกเลิกแล้ว", view=None)
 
+class BootStopView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=30)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if is_authorized(interaction.user.id):
+            return True
+        await interaction.response.send_message("⛔ ไม่มีสิทธิ์", ephemeral=True, delete_after=MSG_TTL)
+        return False
+
+    async def _run(self, interaction, kill_running):
+        self.stop()
+        audit(interaction, f"stop_boot kill_running={kill_running}")
+        await interaction.response.edit_message(content="⏳ กำลังดำเนินการ...", view=None)
+        try:
+            ok, info = await asyncio.to_thread(stop_boot_service, kill_running)
+        except Exception as e:
+            logger.error("stop_boot error:\n%s", traceback.format_exc())
+            ok, info = False, f"{type(e).__name__}"
+        if ok:
+            add_history("Boot Disabled", f"โดย {interaction.user.name}" + (" (หยุดบอทด้วย)" if kill_running else ""))
+            log("🛑 ปิดบูตอัตโนมัติ (Termux:Boot)", YELLOW, force_redraw=True)
+            msg = f"🛑 {info}\nบูตอัตโนมัติถูกปิดแล้ว เครื่องจะไม่เปิดบอทเองหลังรีสตาร์ต"
+            if kill_running:
+                msg += "\n🔌 กำลังหยุดบอทที่รันอยู่ในอีกไม่กี่วินาที"
+            else:
+                msg += "\nบอทที่รันอยู่ตอนนี้ยังทำงานต่อ (ลูปรีสตาร์ตอัตโนมัติถูกหยุดแล้ว)"
+        else:
+            msg = f"❌ {info}"
+        try:
+            await interaction.edit_original_response(content=msg)
+        except Exception:
+            pass
+
+    @discord.ui.button(label="ปิดบูตอัตโนมัติ", emoji="🛑", style=discord.ButtonStyle.danger)
+    async def only_disable(self, interaction, button):
+        await self._run(interaction, False)
+
+    @discord.ui.button(label="ปิดบูต + หยุดบอทเลย", emoji="🔌", style=discord.ButtonStyle.danger)
+    async def disable_and_stop(self, interaction, button):
+        await self._run(interaction, True)
+
+    @discord.ui.button(label="ยกเลิก", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction, button):
+        self.stop()
+        await interaction.response.edit_message(content="ยกเลิกแล้ว", view=None)
+
 class ControlView(discord.ui.View):
     def __init__(self, sync_buttons: bool = True):
         super().__init__(timeout=None)
@@ -3256,6 +3303,14 @@ class ControlView(discord.ui.View):
     async def btn_reboot(self, interaction, button):
         await interaction.response.send_message(
             "⚠️ ต้องการรีสตาร์ตมือถือจริงหรือไม่?", view=RebootConfirmView(), ephemeral=True, delete_after=MSG_TTL)
+
+    @discord.ui.button(label="หยุด Boot", emoji="🛑", style=discord.ButtonStyle.danger, row=4, custom_id="btn_stop_boot")
+    async def btn_stop_boot(self, interaction, button):
+        installed = await asyncio.to_thread(boot_script_installed)
+        state = "ติดตั้งอยู่" if installed else "ไม่พบสคริปต์บูต (อาจปิดไปแล้ว)"
+        await interaction.response.send_message(
+            f"⚠️ หยุดการเปิดบอทอัตโนมัติตอนเปิดเครื่อง (Termux:Boot)\nสถานะสคริปต์บูต: **{state}**\nเลือกวิธีหยุด:",
+            view=BootStopView(), ephemeral=True, delete_after=MSG_TTL)
 
 _LOCK_FH = [None]
 
@@ -3836,6 +3891,8 @@ def boot_script_installed():
         return False
 
 def install_boot_script():
+    if not discord_configured(load_config()):
+        return False, "ต้องตั้งค่า Discord Bot ให้ครบก่อน (เมนู 2) เพื่อให้สั่งหยุดบูตจาก Discord ได้"
     home = os.path.expanduser("~")
     try:
         os.makedirs(BOOT_DIR, mode=0o700, exist_ok=True)
@@ -3859,8 +3916,28 @@ def remove_boot_script():
     except OSError as e:
         return False, f"ลบไม่สำเร็จ: {e}"
 
+def stop_boot_service(kill_running=False):
+    ok, info = remove_boot_script()
+    try:
+        subprocess.run(["pkill", "-f", BOOT_SCRIPT], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    except Exception:
+        pass
+    if kill_running:
+        sig = signal.SIGTERM if HEADLESS[0] else signal.SIGINT
+        try:
+            asyncio.get_running_loop().call_later(2, os.kill, os.getpid(), sig)
+        except RuntimeError:
+            os.kill(os.getpid(), sig)
+    return ok, info
+
 def menu_b_boot():
     ui_screen("เริ่มอัตโนมัติตอนเปิดเครื่อง", "ใช้แอป Termux:Boot เปิดบอทเองหลังรีสตาร์ต")
+    if not discord_configured(CFG):
+        ui_err("ใช้เมนูนี้ไม่ได้: ต้องตั้งค่า Discord Bot ให้ครบก่อน (เมนู 2)")
+        ui_info("เพื่อให้สั่งหยุดบูตอัตโนมัติจาก Discord ได้เสมอ (ปุ่ม 🛑 หยุด Boot)")
+        pause_enter()
+        return
     app = termux_boot_app_installed()
     inst = boot_script_installed()
     if app:
@@ -3882,7 +3959,8 @@ def menu_b_boot():
                 ui_info("ทดสอบทันทีได้ด้วย: sh ~/.termux/boot/rbbot.sh")
                 ui_info(f"ดูผลตอนบูตได้ที่ {BOOT_LOG}")
                 ui_info("เครื่องต้องปลดล็อกหน้าจอ 1 ครั้งหลังรีบูต (Android ถึงจะเปิดให้อ่าน Download ได้)")
-                ui_info("หยุดบอทที่รันเบื้องหลัง: pkill -f -- --service")
+                ui_info("หยุดบูตอัตโนมัติจาก Discord: กดปุ่ม 🛑 หยุด Boot ในแดชบอร์ด")
+                ui_info("หยุดบอทที่รันเบื้องหลังในเครื่อง: pkill -f -- --service")
     pause_enter()
 
 def wait_device_ready(timeout=180):
