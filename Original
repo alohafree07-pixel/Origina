@@ -1432,7 +1432,7 @@ def get_discord_embed(dev_name, is_paused, info=None):
         value=(f"**Place ID**  `{info.get('place', '-') or '-'}`\n"
                f"**Rejoin**  `{info.get('rejoin', 0)}` ครั้ง\n"
                f"**ครั้งล่าสุด**  {last_v}\n"
-               f"**รอบถัดไป**  {next_v}"),
+               f"**Rejoin Auto อีกครั้งใน**  {next_v}"),
         inline=False,
     )
 
@@ -2466,13 +2466,11 @@ def _format_auto_rejoin_text():
 async def _send_bot_report_impl(channel, message="", include_screenshot=False):
     if not await _dc_gate(False):
         return
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
     last_rejoin_str = "ยังไม่เคย Rejoin"
     if STATE.get("last_successful_rejoin", 0.0) > 0:
         last_rejoin_str = datetime.fromtimestamp(STATE["last_successful_rejoin"]).strftime("%Y-%m-%d %H:%M:%S")
 
-    content = f"-# 🕒 อัปเดตล่าสุด {now_str}"
+    content = ""
     auto_hrs = float(cfg_get(CFG, 'auto_rejoin_hours'))
     next_ts = (STATE.get("last_auto_rejoin", 0) + auto_hrs * 3600) if auto_hrs > 0 else 0
     if next_ts <= time.time():
@@ -2495,9 +2493,6 @@ async def _send_bot_report_impl(channel, message="", include_screenshot=False):
             DASH["shot_time"] = datetime.now().strftime("%H:%M:%S")
         if img_bytes or DASH["shot_time"]:
             embed.set_image(url="attachment://screenshot.png")
-        if not img_bytes and DASH["shot_time"]:
-            content += f" · 🖼️ ภาพหน้าจอเมื่อ `{DASH['shot_time']}`"
-        content = content[:DISCORD_MSG_LIMIT]
 
         async with _loop_lock(DASH, "lock"):
             msg, gone = await _get_dash_msg(channel)
