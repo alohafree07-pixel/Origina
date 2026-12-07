@@ -48,7 +48,7 @@ RED = "\033[91m"
 RESET = "\033[0m"
 
 APP_DIR_NAME = "RobloxBotData"
-DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/alohafree07-pixel/Origina/refs/heads/main/Original"
+UPDATE_URL = "https://raw.githubusercontent.com/alohafree07-pixel/Origina/refs/heads/main/Original"
 
 def _script_dir():
     try:
@@ -215,7 +215,6 @@ DEFAULT_CONFIG = {
     "phone_freeze_reboot": True,
     "phone_freeze_max_reboots": 2,
     "auto_update": True,
-    "update_url": "",
 }
 
 def cfg_get(cfg, key):
@@ -856,8 +855,6 @@ def load_config():
     cfg["use_discord"] = bool(cfg.get("use_discord", True))
 
     secrets = load_secrets()
-    cfg["update_url"] = (str(secrets.get("update_url") or "").strip()
-                         if "update_url" in secrets else DEFAULT_UPDATE_URL)
     tok = secrets.get("bot_token")
     if isinstance(tok, str) and tok.strip():
         cfg["bot_token"] = tok.strip()
@@ -872,10 +869,10 @@ def load_config():
     return cfg
 
 def save_config(cfg):
-    stored = {k: v for k, v in cfg.items() if k not in ("bot_token", "update_url")}
+    stored = {k: v for k, v in cfg.items() if k != "bot_token"}
     secrets = load_secrets()
     secrets["bot_token"] = cfg.get("bot_token", "")
-    secrets["update_url"] = str(cfg.get("update_url", "") or "").strip()
+    secrets.pop("update_url", None)
     if save_secrets(secrets):
         atomic_write_json(CONFIG_FILE, stored, private=True, indent=4)
     else:
@@ -3003,7 +3000,7 @@ class BootStopView(discord.ui.View):
         audit(interaction, f"stop_boot kill_running={kill_running}")
         await interaction.response.edit_message(content="⏳ กำลังดำเนินการ...", view=None)
         try:
-            ok, info = await asyncio.to_thread(stop_boot_service, kill_running)
+            ok, info = await asyncio.to_thread(stop_boot_service)
         except Exception as e:
             logger.error("stop_boot error:\n%s", traceback.format_exc())
             ok, info = False, f"{type(e).__name__}"
@@ -3021,6 +3018,8 @@ class BootStopView(discord.ui.View):
             await interaction.edit_original_response(content=msg)
         except Exception:
             pass
+        if ok and kill_running:
+            schedule_self_stop()
 
     @discord.ui.button(label="ปิดบูตอัตโนมัติ", emoji="🛑", style=discord.ButtonStyle.danger)
     async def only_disable(self, interaction, button):
@@ -3439,6 +3438,10 @@ class Monitor:
         STATE["dev_name"] = run_root_text("getprop ro.product.model") or "Android Device"
         load_history()
         add_history("Bot Start", "เริ่มระบบเฝ้าจอ")
+        note = pop_update_note()
+        if note:
+            STATE["update_note"] = note
+            log(f"🔄 {note}", GREEN)
 
     def reset_state(self):
         now = time.time()
@@ -3765,7 +3768,11 @@ class Monitor:
 
             channel = monitor.get_channel()
             if channel:
-                await send_bot_report(channel, "🟢 เริ่มเดินระบบเฝ้าจอ Auto Rejoin แล้ว!")
+                start_msg = "🟢 เริ่มเดินระบบเฝ้าจอ Auto Rejoin แล้ว!"
+                note = STATE.pop("update_note", "")
+                if note:
+                    start_msg += f"\n🔄 {note}"
+                await send_bot_report(channel, start_msg)
             else:
                 log("⚠️ หา Channel ไม่เจอ", RED)
 
@@ -3996,28 +4003,12 @@ def _validate_update(data):
         return f"ไวยากรณ์ผิด (บรรทัด {e.lineno})"
     return None
 
-def check_update_url(url):
-    if not str(url).lower().startswith("https://") or any(c.isspace() for c in str(url)):
-        return False, "URL ต้องขึ้นต้นด้วย https:// และห้ามมีช่องว่าง"
-    data, err = _download_update(url, 0)
-    if data is None:
-        return False, f"ดาวน์โหลดไม่ได้: {err}"
-    problem = _validate_update(data)
-    if problem:
-        return False, f"ไฟล์ใช้ไม่ได้: {problem}"
-    return True, f"ใช้ได้ ({len(data) // 1024} KB, id {_sha256(data)[:8]})"
-
 def self_update(cfg, wait_seconds=90):
     if not cfg_get(cfg, "auto_update"):
         return EXIT_NO_CHANGE, "ปิดอัปเดตอัตโนมัติอยู่"
-    url = str(cfg.get("update_url", "") or "").strip()
-    if not url:
-        return EXIT_NO_CHANGE, "ยังไม่ได้ตั้ง URL อัปเดต"
-    if not url.lower().startswith("https://"):
-        return EXIT_ERROR, "URL อัปเดตต้องเป็น https://"
     path = _bot_script_path()
     current = _read_bytes(path)
-    data, err = _download_update(url, wait_seconds)
+    data, err = _download_update(UPDATE_URL, wait_seconds)
     if data is None:
         return EXIT_ERROR, f"ดาวน์โหลดอัปเดตไม่สำเร็จ: {err}"
     problem = _validate_update(data)
@@ -4040,7 +4031,7 @@ def self_update(cfg, wait_seconds=90):
         os.remove(UPDATE_OK_MARK)
     except OSError:
         pass
-    return EXIT_UPDATED, f"อัปเดตบอทแล้ว {old_id[:8] or '-'} → {new_id[:8]}"
+    return EXIT_UPDATED, f"อัปเดตไฟล์ {path} แล้ว ({old_id[:8] or '-'} → {new_id[:8]}) เวอร์ชันเก่าสำรองไว้ที่ {path}.prev"
 
 def rollback_update():
     path = _bot_script_path()
@@ -4073,12 +4064,47 @@ def wait_storage_ready(timeout=120):
         time.sleep(5)
     return STORAGE["ok"]
 
+UPDATE_NOTE_FILE = os.path.join(os.path.expanduser("~"), ".rb_update_note")
+
+def write_update_note(text):
+    try:
+        with open(UPDATE_NOTE_FILE, "w", encoding="utf-8") as f:
+            f.write(text)
+    except OSError:
+        pass
+
+def pop_update_note():
+    try:
+        with open(UPDATE_NOTE_FILE, "r", encoding="utf-8") as f:
+            text = f.read().strip()
+        os.remove(UPDATE_NOTE_FILE)
+        return text
+    except OSError:
+        return ""
+
+def last_update_log_line():
+    try:
+        size = os.path.getsize(LOG_FILE)
+        with open(LOG_FILE, "rb") as f:
+            f.seek(max(0, size - 128 * 1024))
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    for ln in reversed(lines):
+        if "[UPDATE]" in ln:
+            return ln.strip()
+    return ""
+
 def _cli_self_update():
     wait_storage_ready(120)
     cfg = load_config()
     code, info = self_update(cfg)
     print(info)
+    logger.info(f"[UPDATE] {info}")
     if code == EXIT_UPDATED:
+        load_history()
+        add_history("Self Update", info)
+        write_update_note(info)
         _notify_update(cfg, f"🔄 {info}")
     return code
 
@@ -4087,30 +4113,25 @@ def _cli_rollback():
     cfg = load_config()
     ok, info = rollback_update()
     print(info)
+    logger.info(f"[UPDATE] {info}")
     if ok:
+        load_history()
+        add_history("Update Rollback", info)
+        write_update_note(f"ย้อนกลับเวอร์ชัน: {info}")
         _notify_update(cfg, f"⏪ {info}")
     return 0 if ok else 1
 
 def menu_b_update_settings():
-    cur = CFG.get("update_url") or ""
     on = cfg_get(CFG, "auto_update")
-    ui_info(f"อัปเดตอัตโนมัติ: {'เปิด' if on else 'ปิด'} | URL: {trim_visible(cur, 40) if cur else 'ยังไม่ตั้ง'}")
-    ui_warn("ใครคุม URL นี้ = คุมบอทที่มีสิทธิ์ root ใช้ลิงก์จากที่ที่คุณคุมเองเท่านั้น (เช่น repo ส่วนตัวของคุณ)")
-    url = ask("URL ไฟล์ bot.py แบบ raw (https)", " (Enter = คงเดิม / - = ลบ)")
-    if url == "-":
-        CFG["update_url"] = ""
-    elif url:
-        ok, info = check_update_url(url)
-        if ok:
-            CFG["update_url"] = url
-            ui_ok(f"บันทึก URL แล้ว — {info}")
-        else:
-            ui_err(info)
-    v = ask("เปิดอัปเดตอัตโนมัติทุกครั้งที่บูตไหม", " (y/n / Enter = คงเดิม)").lower()
+    ui_info(f"อัปเดตอัตโนมัติทุกครั้งที่บูต: {'เปิด' if on else 'ปิด'}")
+    ui_info(f"ดึงไฟล์จากลิงก์ตายตัว: {trim_visible(UPDATE_URL, 60)}")
+    last = last_update_log_line()
+    ui_info(f"ผลอัปเดตล่าสุดใน log: {trim_visible(last, 70)}" if last else "ผลอัปเดตล่าสุดใน log: ยังไม่มี")
+    v = ask("เปิดอัปเดตอัตโนมัติตอนบูตไหม", " (y/n / Enter = คงเดิม)").lower()
     if v in ("y", "n"):
         CFG["auto_update"] = (v == "y")
-    save_config(CFG)
-    ui_ok("บันทึกเรียบร้อย")
+        save_config(CFG)
+        ui_ok("บันทึกเรียบร้อย")
 
 def termux_boot_app_installed():
     return "package:com.termux.boot" in run_root_text("pm list packages com.termux.boot", timeout=10)
@@ -4148,20 +4169,18 @@ def remove_boot_script():
     except OSError as e:
         return False, f"ลบไม่สำเร็จ: {e}"
 
-def stop_boot_service(kill_running=False):
+def stop_boot_service():
     ok, info = remove_boot_script()
     try:
         subprocess.run(["pkill", "-f", BOOT_SCRIPT], stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     except Exception:
         pass
-    if kill_running:
-        sig = signal.SIGTERM if HEADLESS[0] else signal.SIGINT
-        try:
-            asyncio.get_running_loop().call_later(2, os.kill, os.getpid(), sig)
-        except RuntimeError:
-            os.kill(os.getpid(), sig)
     return ok, info
+
+def schedule_self_stop(delay=2):
+    sig = signal.SIGTERM if HEADLESS[0] else signal.SIGINT
+    asyncio.get_running_loop().call_later(delay, os.kill, os.getpid(), sig)
 
 def menu_b_boot():
     ui_screen("เริ่มอัตโนมัติตอนเปิดเครื่อง", "ใช้แอป Termux:Boot เปิดบอทเองหลังรีสตาร์ต")
@@ -4170,8 +4189,7 @@ def menu_b_boot():
         ui_info("เพื่อให้สั่งหยุดบูตอัตโนมัติจาก Discord ได้เสมอ (ปุ่ม 🛑 หยุด Boot)")
         pause_enter()
         return
-    if ask("ตั้งค่าอัปเดตอัตโนมัติตอนบูตไหม", " (y/n)").lower() == "y":
-        menu_b_update_settings()
+    menu_b_update_settings()
     app = termux_boot_app_installed()
     inst = boot_script_installed()
     if app:
