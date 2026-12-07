@@ -157,7 +157,8 @@ REJOIN_HARD_TIMEOUT_EXTRA = 150
 FATAL_CONFIRM = 3
 FATAL_RETRY_SECONDS = 1800
 KEY_PANEL_CONFIRM = 2
-MSG_TTL = 60
+BOT_VERSION = "2.0.0"
+MSG_TTL = 60  # ทุกข้อความที่บอทส่งจะถูกลบอัตโนมัติภายใน 60 วินาที
 
 DC_BACKOFF_BASE = 5
 DC_BACKOFF_MAX = 300
@@ -1325,8 +1326,9 @@ def _rel_ts(ts):
     return f"<t:{ts}:R>" if ts > 0 else None
 
 def get_discord_embed(dev_name, is_paused, info=None):
+    """สร้างแดชบอร์ด Discord รูปแบบ Control Center พร้อมเวอร์ชันและสถานะ Termux:Boot"""
     info = info or {}
-    cpu_usage = 0
+    cpu_usage = 0.0
     try:
         samples = _read_cpu_samples()
         if samples:
@@ -1337,42 +1339,61 @@ def get_discord_embed(dev_name, is_paused, info=None):
             if t2 - t1 > 0:
                 cpu_usage = round(100 * ((t2 - t1) - (i2 - i1)) / (t2 - t1), 2)
     except Exception:
-        cpu_usage = 0
+        cpu_usage = 0.0
 
     try:
         mem_total = mem_avail = 0
-        with open("/proc/meminfo", "r") as f:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
             for ln in f:
                 if ln.startswith("MemTotal:"):
                     mem_total = int(ln.split()[1])
                 elif ln.startswith("MemAvailable:"):
                     mem_avail = int(ln.split()[1])
         mem_total_gb = round(mem_total / (1024 * 1024), 2)
-        mem_avail_pct = round((mem_avail / mem_total) * 100, 2) if mem_total > 0 else 0
+        mem_avail_pct = round((mem_avail / mem_total) * 100, 2) if mem_total else 0.0
         mem_usage_pct = round(100 - mem_avail_pct, 2)
     except Exception:
-        mem_total_gb = mem_avail_pct = mem_usage_pct = 0
+        mem_total_gb = mem_avail_pct = mem_usage_pct = 0.0
 
     try:
-        with open("/proc/uptime", "r") as f:
+        with open("/proc/uptime", "r", encoding="utf-8") as f:
             up_sec = float(f.readline().split()[0])
         uptime_hrs = round(up_sec / 3600, 2)
     except Exception:
-        uptime_hrs = 0
+        uptime_hrs = 0.0
 
     if (STATE.get("bot_unresponsive") or STATE.get("net_dropped")
             or STATE.get("probe_fail", 0) >= PROBE_FAIL_ALERT):
         color = 0xED4245
+        health = "🔴 SYSTEM ALERT"
     elif is_paused or STATE.get("key_active"):
         color = 0xFEE75C
+        health = "🟡 ATTENTION"
     else:
-        color = 0x57F287
+        color = 0x5865F2
+        health = "🟢 SYSTEM ONLINE"
 
-    embed = discord.Embed(color=color, timestamp=discord.utils.utcnow())
-    embed.set_author(name=f"ROBLOX AUTO BOT  •  {dev_name}")
+    # แยกสถานะการติดตั้งออกจากโหมดที่โปรเซสนี้ถูกเรียก เพื่อไม่กล่าวอ้างว่า Android
+    # เพิ่งบูตเครื่อง ทั้งที่ตรวจได้เพียงแพ็กเกจและสคริปต์ที่ติดตั้งอยู่
+    try:
+        boot = get_termux_boot_status()
+    except Exception:
+        boot = {"app": False, "script": False, "enabled": False, "service": bool(HEADLESS[0])}
 
-    status = info.get("status") or get_status_text()
-    desc = f"### {status}"
+    app_text = "✅ พบแอป" if boot.get("app") else "❌ ไม่พบแอป"
+    script_text = "✅ ติดตั้งสคริปต์แล้ว" if boot.get("script") else "⚠️ ยังไม่มีสคริปต์"
+    boot_state = "🟢 เปิดใช้งานได้" if boot.get("enabled") else "🟠 ยังไม่พร้อมใช้งาน"
+    run_mode = "`Service / Boot mode`" if boot.get("service") else "`Manual / Foreground`"
+
+    embed = discord.Embed(
+        title="ROBLOX AUTO BOT  /  CONTROL CENTER",
+        color=color,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_author(name=f"SYSTEM MONITOR  •  {dev_name}")
+
+    status = str(info.get("status") or get_status_text())
+    desc = f"{health}  ·  **{status}**"
     if is_paused:
         desc += "  `PAUSED`"
     note = info.get("note")
@@ -1382,21 +1403,35 @@ def get_discord_embed(dev_name, is_paused, info=None):
 
     last_v = _rel_ts(info.get("last_ts")) or "`ยังไม่เคย`"
     next_v = _rel_ts(info.get("next_ts")) or f"`{info.get('auto', '-') or '-'}`"
-    embed.add_field(name="🗺️ แมพ", value=f"`{info.get('place', '-') or '-'}`", inline=True)
-    embed.add_field(name="🔁 Rejoin", value=f"**{info.get('rejoin', 0)}** ครั้ง", inline=True)
-    embed.add_field(name="🕒 ล่าสุด", value=last_v, inline=True)
-    embed.add_field(name="⏳ รีจอยถัดไป", value=next_v, inline=True)
-    embed.add_field(name="📱 อุปกรณ์", value=f"`{dev_name}`", inline=True)
-    embed.add_field(name="🔋 เครื่องเปิดมา", value=f"`{uptime_hrs}` ชม.", inline=True)
+    embed.add_field(
+        name="🎮 GAME SESSION",
+        value=(f"**Place ID**  `{info.get('place', '-') or '-'}`\n"
+               f"**Rejoin**  `{info.get('rejoin', 0)}` ครั้ง\n"
+               f"**ครั้งล่าสุด**  {last_v}\n"
+               f"**รอบถัดไป**  {next_v}"),
+        inline=False,
+    )
+    embed.add_field(name="📱 DEVICE", value=f"`{dev_name}`\nเปิดเครื่องมา `{uptime_hrs}` ชม.", inline=True)
+    embed.add_field(name="🤖 BOT VERSION", value=f"`v{BOT_VERSION}`\nข้อความหมดอายุ `{MSG_TTL}s`", inline=True)
 
-    res = (f"CPU  {_txt_bar(cpu_usage, 12)}  {float(cpu_usage):5.1f}%\n"
-           f"RAM  {_txt_bar(mem_usage_pct, 12)}  {float(mem_usage_pct):5.1f}%   ว่าง {float(mem_avail_pct):.1f}%")
-    embed.add_field(name="📊 ทรัพยากรเครื่อง", value=f"```\n{res}\n```", inline=False)
+    boot_value = (
+        f"**ภาพรวม:** {boot_state}\n"
+        f"{app_text}  ·  {script_text}\n"
+        f"**โหมดรันปัจจุบัน:** {run_mode}"
+    )
+    embed.add_field(name="🚀 TERMUX:BOOT", value=boot_value[:1024], inline=False)
 
+    resources = (
+        f"CPU  {_txt_bar(cpu_usage, 12)}  **{cpu_usage:.1f}%**\n"
+        f"RAM  {_txt_bar(mem_usage_pct, 12)}  **{mem_usage_pct:.1f}%**  ·  ว่าง {mem_avail_pct:.1f}%"
+    )
+    embed.add_field(name="📊 DEVICE HEALTH", value=resources, inline=False)
     if info.get("data"):
-        embed.add_field(name="📁 ที่เก็บข้อมูล", value=str(info["data"])[:1000], inline=False)
-    embed.set_footer(text=f"RAM รวม {mem_total_gb} GB")
+        embed.add_field(name="📁 STORAGE", value=str(info["data"])[:1000], inline=False)
+
+    embed.set_footer(text=f"ROBLOX AUTO BOT  •  v{BOT_VERSION}  •  Auto-delete {MSG_TTL}s")
     return embed
+
 
 async def join_roblox_async(cfg):
     place_id = extract_place_id(cfg.get("place_id", ""))
@@ -2076,6 +2111,8 @@ async def _dc_pace():
         await asyncio.sleep(slot - now)
 
 async def _safe_send(channel, critical=False, **kwargs):
+    # บังคับ TTL ที่จุดส่งกลาง เพื่อไม่ให้ข้อความใดหลุดจากกฎ 60 วินาที
+    kwargs["delete_after"] = MSG_TTL
     if not await _dc_gate(critical):
         return None
     for attempt in range(DC_SEND_RETRIES):
@@ -2248,11 +2285,12 @@ def _cli_send(argv):
     print(("OK: " if ok else "ERROR: ") + info)
     return 0 if ok else 1
 
-DASH = {"msg": None, "lock": None, "shot_time": None}
+DASH = {"msg": None, "lock": None, "shot_time": None, "created_at": 0.0}
 
 def reset_dash_state():
     DASH["msg"] = None
     DASH["lock"] = None
+    DASH["created_at"] = 0.0
 
 def _load_dash_id(channel_id=None):
     try:
@@ -2346,6 +2384,23 @@ async def _send_bot_report_impl(channel, message="", include_screenshot=False):
 
         async with _loop_lock(DASH, "lock"):
             msg, gone = await _get_dash_msg(channel)
+            # หมุนข้อความ Dashboard ก่อนครบ 60 วินาที เพื่อให้ตัวใหม่มีอายุเต็มรอบ
+            # และไม่มีข้อความ Dashboard ถาวรหลุดจากกฎ auto-delete
+            created_at = float(DASH.get("created_at", 0.0) or 0.0)
+            if msg and (created_at <= 0 or time.time() - created_at >= MSG_TTL - 5):
+                try:
+                    await _dc_pace()
+                    await msg.delete()
+                    dc_note_success()
+                except discord.NotFound:
+                    pass
+                except Exception as e:
+                    dc_note_failure(e)
+                    logger.warning("หมุน Dashboard เดิมไม่สำเร็จ: %r", e)
+                    return
+                DASH["msg"] = None
+                msg = None
+                gone = True
             if msg:
                 try:
                     kwargs = dict(content=content, embed=embed, view=view)
@@ -2372,6 +2427,7 @@ async def _send_bot_report_impl(channel, message="", include_screenshot=False):
                 new_msg = await _safe_send(channel, content=content, embed=embed, view=view)
             if new_msg:
                 DASH["msg"] = new_msg
+                DASH["created_at"] = time.time()
                 _save_dash_id(new_msg.id, getattr(channel, "id", None))
     except Exception as e:
         log(f"ส่งรายงานพลาด: {e}", RED)
@@ -3177,10 +3233,10 @@ class ControlView(discord.ui.View):
             else:
                 result = f"❔ ตรวจสอบไม่สำเร็จ/สรุปไม่ได้\nรายละเอียด: {str(detail)[:900]}"
                 add_history("Phone Freeze Check", f"โดย {interaction.user.name}: สรุปไม่ได้ — {detail}")
-            await interaction.followup.send(result, ephemeral=True)
+            await interaction.followup.send(result, ephemeral=True, delete_after=MSG_TTL)
         except Exception as e:
             logger.error("Discord phone check error:\n%s", traceback.format_exc())
-            await interaction.followup.send(f"❌ ตรวจสอบล้มเหลว: `{type(e).__name__}`", ephemeral=True)
+            await interaction.followup.send(f"❌ ตรวจสอบล้มเหลว: `{type(e).__name__}`", ephemeral=True, delete_after=MSG_TTL)
 
     @discord.ui.button(label="เปลี่ยนแมพ", emoji="🗺️", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_map")
     async def btn_map(self, interaction, button):
@@ -3282,7 +3338,7 @@ class ControlView(discord.ui.View):
                 pages = [["ยังไม่มีรายการให้แสดง"]]
             view = HistoryView(pages, summary, len(REJOIN_HISTORY))
             await interaction.response.send_message(
-                view.render(), view=view, ephemeral=True,
+                view.render(), view=view, ephemeral=True, delete_after=MSG_TTL,
                 allowed_mentions=discord.AllowedMentions.none())
             view.origin = interaction
         except Exception as e:
@@ -3291,7 +3347,7 @@ class ControlView(discord.ui.View):
             msg = f"❌ เปิดประวัติไม่สำเร็จ: `{type(e).__name__}` (ดูรายละเอียดใน Log เมนู 5)"
             try:
                 if interaction.response.is_done():
-                    await interaction.followup.send(msg, ephemeral=True)
+                    await interaction.followup.send(msg, ephemeral=True, delete_after=MSG_TTL)
                 else:
                     await interaction.response.send_message(msg, ephemeral=True, delete_after=MSG_TTL)
             except Exception:
@@ -3317,10 +3373,13 @@ class ControlView(discord.ui.View):
 
     @discord.ui.button(label="หยุด Boot", emoji="🛑", style=discord.ButtonStyle.danger, row=4, custom_id="btn_stop_boot")
     async def btn_stop_boot(self, interaction, button):
-        installed = await asyncio.to_thread(boot_script_installed)
-        state = "ติดตั้งอยู่" if installed else "ไม่พบสคริปต์บูต (อาจปิดไปแล้ว)"
+        boot = await asyncio.to_thread(get_termux_boot_status)
+        app_state = "พบแอป" if boot["app"] else "ไม่พบแอป"
+        script_state = "ติดตั้งแล้ว" if boot["script"] else "ยังไม่ติดตั้ง"
+        enabled_state = "🟢 เปิดใช้งานได้" if boot["enabled"] else "🟠 ยังไม่พร้อม"
         await interaction.response.send_message(
-            f"⚠️ หยุดการเปิดบอทอัตโนมัติตอนเปิดเครื่อง (Termux:Boot)\nสถานะสคริปต์บูต: **{state}**\nเลือกวิธีหยุด:",
+            f"🚀 **สถานะ Termux:Boot**\n{enabled_state}\nแอป: **{app_state}** · สคริปต์: **{script_state}**\n"
+            f"โหมดรันปัจจุบัน: **{'Service' if boot['service'] else 'Manual'}**\nเลือกวิธีหยุด:",
             view=BootStopView(), ephemeral=True, delete_after=MSG_TTL)
 
 _LOCK_FH = [None]
@@ -3419,10 +3478,15 @@ class Monitor:
         self.game_monitor_loop = tasks.loop(seconds=interval)(self._monitor_loop_body)
         self.bot_watchdog = tasks.loop(seconds=WATCHDOG_INTERVAL)(self._watchdog_body)
         self.dash_refresh = tasks.loop(seconds=3)(self._dash_refresh_body)
+        self.presence_refresh = tasks.loop(seconds=60)(self._presence_refresh_body)
+        self.discord_dashboard_refresh = tasks.loop(seconds=MSG_TTL - 5)(self._discord_dashboard_refresh_body)
         self.game_monitor_loop.before_loop(self._wait_ready)
         self.bot_watchdog.before_loop(self._wait_ready)
+        self.presence_refresh.before_loop(self._wait_ready)
+        self.discord_dashboard_refresh.before_loop(self._wait_ready)
 
     def prepare_environment(self):
+        log(f"🤖 ROBLOX AUTO BOT v{BOT_VERSION}", GREEN, force_redraw=True)
         TIMEOUT_BIN[0] = bool(run_root_text("command -v timeout", timeout=10))
         if cfg_get(self.cfg, "device_tweaks"):
             run_root_text(
@@ -3722,6 +3786,29 @@ class Monitor:
             _LAST_DASH_RENDER[0] = time.time()
             print_bot_dashboard()
 
+    async def refresh_discord_presence(self):
+        if not self.bot:
+            return
+        try:
+            boot = await asyncio.to_thread(get_termux_boot_status)
+            boot_label = "ON" if boot.get("enabled") else "NOT SET"
+            activity = discord.Activity(
+                type=discord.ActivityType.watching,
+                name=f"v{BOT_VERSION}  •  Termux:Boot {boot_label}",
+            )
+            await self.bot.change_presence(status=discord.Status.online, activity=activity)
+        except Exception as e:
+            logger.warning("อัปเดต Discord presence ไม่สำเร็จ: %r", e)
+
+    async def _presence_refresh_body(self):
+        await self.refresh_discord_presence()
+
+    async def _discord_dashboard_refresh_body(self):
+        if self.use_discord:
+            channel = self.get_channel()
+            if channel is not None:
+                await send_bot_report(channel)
+
     async def start_services(self, channel):
         touch_heartbeat()
         if not self.game_monitor_loop.is_running():
@@ -3730,6 +3817,10 @@ class Monitor:
             self.bot_watchdog.start()
         if not self.dash_refresh.is_running():
             self.dash_refresh.start()
+        if not self.presence_refresh.is_running():
+            self.presence_refresh.start()
+        if self.use_discord and not self.discord_dashboard_refresh.is_running():
+            self.discord_dashboard_refresh.start()
 
         init_probe = await abatch_root(_build_health_commands(self.cfg, False), timeout=15)
         fg_ok, _ = _is_roblox_foreground(init_probe)
@@ -3755,6 +3846,7 @@ class Monitor:
         @bot.event
         async def on_ready():
             log(f"✅ เชื่อมต่อ {bot.user.name} สำเร็จ!", GREEN, force_redraw=True)
+            await monitor.refresh_discord_presence()
             if monitor.ready_once:
                 await handle_discord_back(monitor.get_channel())
                 return
@@ -3993,7 +4085,11 @@ def _validate_update(data):
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return "ไม่ใช่ข้อความ UTF-8"
-    if "def main():" not in text or "--service" not in text or "if __name__" not in text:
+    if ("def main():" not in text or "--service" not in text or "if __name__" not in text
+            or "BOT_VERSION" not in text or "get_termux_boot_status" not in text
+            or 'kwargs["delete_after"] = MSG_TTL' not in text
+            or "discord_dashboard_refresh" not in text
+            or "refresh_discord_presence" not in text):
         return "ไม่ใช่ไฟล์บอทที่ถูกต้อง"
     if "--self-update" not in text or "--rollback" not in text:
         return "ไฟล์ใหม่ไม่มีระบบอัปเดต/ย้อนกลับ (กันอัปเดตทับจนเสียระบบอัปเดต)"
@@ -4142,6 +4238,18 @@ def boot_script_installed():
             return BOOT_MARK in f.read()
     except OSError:
         return False
+
+def get_termux_boot_status():
+    """คืนสถานะ Termux:Boot จากแอป, boot script และโหมดรันของโปรเซสปัจจุบัน"""
+    app_installed = bool(termux_boot_app_installed())
+    script_installed = bool(boot_script_installed())
+    service_mode = bool(HEADLESS[0] or "--service" in sys.argv)
+    return {
+        "app": app_installed,
+        "script": script_installed,
+        "enabled": app_installed and script_installed,
+        "service": service_mode,
+    }
 
 def install_boot_script():
     if not discord_configured(load_config()):
