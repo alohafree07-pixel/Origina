@@ -159,7 +159,7 @@ FATAL_CONFIRM = 3
 FATAL_RETRY_SECONDS = 1800
 KEY_PANEL_CONFIRM = 2
 BOT_VERSION = "2.0.1"
-MSG_TTL = 60  # ทุกข้อความที่บอทส่งจะถูกลบอัตโนมัติภายใน 60 วินาที
+MSG_TTL = 60
 
 DC_BACKOFF_BASE = 5
 DC_BACKOFF_MAX = 300
@@ -1327,8 +1327,8 @@ def _rel_ts(ts):
     return f"<t:{ts}:R>" if ts > 0 else None
 
 def get_discord_embed(dev_name, is_paused, info=None):
-    """สร้างแดชบอร์ด Discord รูปแบบ Control Center พร้อมเวอร์ชันและสถานะ Termux:Boot"""
     info = info or {}
+
     cpu_usage = 0.0
     try:
         samples = _read_cpu_samples()
@@ -1366,25 +1366,13 @@ def get_discord_embed(dev_name, is_paused, info=None):
     if (STATE.get("bot_unresponsive") or STATE.get("net_dropped")
             or STATE.get("probe_fail", 0) >= PROBE_FAIL_ALERT):
         color = 0xED4245
-        health = "🔴 SYSTEM ALERT"
+        health_icon, health_text = "🔴", "SYSTEM ALERT"
     elif is_paused or STATE.get("key_active"):
         color = 0xFEE75C
-        health = "🟡 ATTENTION"
+        health_icon, health_text = "🟡", "ATTENTION"
     else:
         color = 0x5865F2
-        health = "🟢 SYSTEM ONLINE"
-
-    # แยกสถานะการติดตั้งออกจากโหมดที่โปรเซสนี้ถูกเรียก เพื่อไม่กล่าวอ้างว่า Android
-    # เพิ่งบูตเครื่อง ทั้งที่ตรวจได้เพียงแพ็กเกจและสคริปต์ที่ติดตั้งอยู่
-    try:
-        boot = get_termux_boot_status()
-    except Exception:
-        boot = {"app": False, "script": False, "enabled": False, "service": bool(HEADLESS[0])}
-
-    app_text = "✅ พบแอป" if boot.get("app") else "❌ ไม่พบแอป"
-    script_text = "✅ ติดตั้งสคริปต์แล้ว" if boot.get("script") else "⚠️ ยังไม่มีสคริปต์"
-    boot_state = "🟢 เปิดใช้งานได้" if boot.get("enabled") else "🟠 ยังไม่พร้อมใช้งาน"
-    run_mode = "`Service / Boot mode`" if boot.get("service") else "`Manual / Foreground`"
+        health_icon, health_text = "🟢", "SYSTEM ONLINE"
 
     embed = discord.Embed(
         title="ROBLOX AUTO BOT  /  CONTROL CENTER",
@@ -1394,41 +1382,48 @@ def get_discord_embed(dev_name, is_paused, info=None):
     embed.set_author(name=f"SYSTEM MONITOR  •  {dev_name}")
 
     status = str(info.get("status") or get_status_text())
-    desc = f"{health}  ·  **{status}**"
+    desc = f"{health_icon}  **{health_text}**\n> {status}"
     if is_paused:
         desc += "  `PAUSED`"
     note = info.get("note")
     if note:
-        desc += "\n> " + str(note).replace("\n", "\n> ")
+        desc += "\n\n> ⚠️ " + str(note).replace("\n", "\n> ")
     embed.description = desc[:4000]
 
     last_v = _rel_ts(info.get("last_ts")) or "`ยังไม่เคย`"
     next_v = _rel_ts(info.get("next_ts")) or f"`{info.get('auto', '-') or '-'}`"
     embed.add_field(
-        name="🎮 GAME SESSION",
+        name="🎮  GAME SESSION",
         value=(f"**Place ID**  `{info.get('place', '-') or '-'}`\n"
                f"**Rejoin**  `{info.get('rejoin', 0)}` ครั้ง\n"
                f"**ครั้งล่าสุด**  {last_v}\n"
                f"**รอบถัดไป**  {next_v}"),
         inline=False,
     )
-    embed.add_field(name="📱 DEVICE", value=f"`{dev_name}`\nเปิดเครื่องมา `{uptime_hrs}` ชม.", inline=True)
-    embed.add_field(name="🤖 BOT VERSION", value=f"`v{BOT_VERSION}`\nข้อความทั่วไปหมดอายุ `{MSG_TTL}s`\nDashboard คงอยู่ถาวร", inline=True)
 
-    boot_value = (
-        f"**ภาพรวม:** {boot_state}\n"
-        f"{app_text}  ·  {script_text}\n"
-        f"**โหมดรันปัจจุบัน:** {run_mode}"
+    embed.add_field(
+        name="📱  DEVICE & BOT",
+        value=(f"**Device**  `{dev_name}`  ·  เปิดเครื่องมา `{uptime_hrs}` ชม.\n"
+               f"**Bot Version**  `v{BOT_VERSION}`  ·  ข้อความหมดอายุ `{MSG_TTL}s`\n"
+               f"**Dashboard**  คงอยู่ถาวร"),
+        inline=False,
     )
-    embed.add_field(name="🚀 TERMUX:BOOT", value=boot_value[:1024], inline=False)
 
-    resources = (
-        f"CPU  {_txt_bar(cpu_usage, 12)}  **{cpu_usage:.1f}%**\n"
-        f"RAM  {_txt_bar(mem_usage_pct, 12)}  **{mem_usage_pct:.1f}%**  ·  ว่าง {mem_avail_pct:.1f}%"
+    cpu_bar = _txt_bar(cpu_usage, 12)
+    ram_bar = _txt_bar(mem_usage_pct, 12)
+    embed.add_field(
+        name="📊  DEVICE HEALTH",
+        value=(f"CPU  `{cpu_bar}`  **{cpu_usage:.1f}%**\n"
+               f"RAM  `{ram_bar}`  **{mem_usage_pct:.1f}%**  ·  ว่าง `{mem_avail_pct:.1f}%`"),
+        inline=False,
     )
-    embed.add_field(name="📊 DEVICE HEALTH", value=resources, inline=False)
+
     if info.get("data"):
-        embed.add_field(name="📁 STORAGE", value=str(info["data"])[:1000], inline=False)
+        embed.add_field(
+            name="📁  STORAGE",
+            value=str(info["data"])[:1024],
+            inline=False,
+        )
 
     embed.set_footer(text=f"ROBLOX AUTO BOT  •  v{BOT_VERSION}  •  Alerts auto-delete {MSG_TTL}s  •  Dashboard stays")
     return embed
@@ -2112,12 +2107,11 @@ async def _dc_pace():
         await asyncio.sleep(slot - now)
 
 async def _safe_send(channel, critical=False, persistent=False, **kwargs):
-    """ส่งข้อความทั่วไปให้หมดอายุใน 60 วินาที ยกเว้น Dashboard ที่ต้องคงอยู่"""
     if persistent:
-        # Dashboard เป็นข้อความควบคุมหลัก: ห้ามตั้ง delete_after
+
         kwargs.pop("delete_after", None)
     else:
-        # บังคับ TTL ที่จุดส่งกลาง ป้องกันข้อความแจ้งเตือนหลุดกฎ
+
         kwargs["delete_after"] = MSG_TTL
     if not await _dc_gate(critical):
         return None
@@ -2231,7 +2225,6 @@ def send_to_discord(text, mention=False, temp=False, critical=False, wait=True, 
         return False
 
 def _schedule_standalone_discord_delete(bot_token, channel_id, message_id, delay=MSG_TTL):
-    """ตั้งเวลาลบข้อความผ่าน Discord REST API (ใช้ได้แม้ event loop ปิดแล้ว)"""
     def _delete():
         url = (f"https://discord.com/api/v10/channels/{int(channel_id)}"
                f"/messages/{int(message_id)}")
@@ -2249,7 +2242,7 @@ def _schedule_standalone_discord_delete(bot_token, channel_id, message_id, delay
                     pass
                 return
             except urllib.error.HTTPError as e:
-                if e.code == 404:  # ถูกลบไปแล้ว ไม่ต้องทำซ้ำ
+                if e.code == 404:
                     return
                 if e.code == 429 and attempt < 2:
                     try:
@@ -2265,7 +2258,7 @@ def _schedule_standalone_discord_delete(bot_token, channel_id, message_id, delay
                 return
 
     timer = threading.Timer(max(1, float(delay)), _delete)
-    # ไม่เป็น daemon เพื่อให้ข้อความที่ส่งจากคำสั่ง --send ถูกลบ แม้โปรแกรมหลักจบแล้ว
+
     timer.daemon = False
     timer.start()
 
@@ -2388,7 +2381,6 @@ async def _get_dash_msg(channel):
         return None, False
 
 async def cleanup_legacy_update_notices(channel, bot_user_id):
-    """เก็บกวาดข้อความแจ้งอัปเดตเก่าจากบอทตัวเอง โดยไม่แตะ Dashboard"""
     markers = ("อัปเดตไฟล์", "อัปเดตถอน", "ย้อนกลับเวอร์ชัน")
     try:
         async for msg in channel.history(limit=100):
@@ -2397,8 +2389,8 @@ async def cleanup_legacy_update_notices(channel, bot_user_id):
             body = str(getattr(msg, "content", "") or "")
             if not any(marker in body for marker in markers):
                 continue
-            # ข้อความแจ้งอัปเดตเก่าจาก standalone ไม่มีตัวตั้งเวลาลบที่ทำงานต่อ
-            # จึงลบข้อความที่เกิน 60 วินาทีทันที ส่วนข้อความใหม่ให้ลบเมื่อครบเวลา
+
+
             age = max(0.0, (discord.utils.utcnow() - msg.created_at).total_seconds())
             remaining = MSG_TTL - age
             if remaining <= 0:
@@ -2472,7 +2464,7 @@ async def _send_bot_report_impl(channel, message="", include_screenshot=False):
 
         async with _loop_lock(DASH, "lock"):
             msg, gone = await _get_dash_msg(channel)
-            # Dashboard เป็นข้อความถาวร: แก้ไขข้อความเดิม ห้ามลบหรือกำหนด delete_after
+
             if msg:
                 try:
                     kwargs = dict(content=content, embed=embed, view=view)
@@ -3265,7 +3257,7 @@ class ControlView(discord.ui.View):
             "⚠️ ต้องการปิดเกมจริงหรือไม่? (ถ้าไม่ได้กดพัก บอทอาจ Rejoin ให้เอง)",
             view=ConfirmActionView(_do), ephemeral=True, delete_after=MSG_TTL)
 
-    @discord.ui.button(label="ล้าง RAM", emoji="🧹", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_ram")
+    @discord.ui.button(label="ล้าง RAM", emoji="🧹", style=discord.ButtonStyle.secondary, row=2, custom_id="btn_ram")
     async def btn_ram(self, interaction, button):
         log("เคลียร์ RAM", YELLOW)
         await interaction.response.defer()
@@ -3274,7 +3266,7 @@ class ControlView(discord.ui.View):
         add_history("Clear RAM", f"โดย {interaction.user.name}")
         await interaction.followup.send("🧹 เคลียร์ RAM แล้ว!", delete_after=MSG_TTL)
 
-    @discord.ui.button(label="ล้าง Termux", emoji="🧼", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_termux_junk")
+    @discord.ui.button(label="ล้าง Termux", emoji="🧼", style=discord.ButtonStyle.secondary, row=2, custom_id="btn_termux_junk")
     async def btn_termux_junk(self, interaction, button):
         log("เคลียร์ขยะ Termux", YELLOW)
         await interaction.response.defer()
@@ -3282,7 +3274,7 @@ class ControlView(discord.ui.View):
         add_history("Clean Termux", f"โดย {interaction.user.name}")
         await interaction.followup.send("🧹 ลบขยะ Termux แล้ว!", delete_after=MSG_TTL)
 
-    @discord.ui.button(label="ลบ Log", emoji="🗑️", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_clear_logs")
+    @discord.ui.button(label="ลบ Log", emoji="🗑️", style=discord.ButtonStyle.secondary, row=2, custom_id="btn_clear_logs")
     async def btn_clear_logs(self, interaction, button):
         async def _do(inter):
             log("ลบ Log เกม", YELLOW)
@@ -3293,7 +3285,7 @@ class ControlView(discord.ui.View):
             "⚠️ ต้องการลบ Log เกมทั้งหมดจริงหรือไม่?",
             view=ConfirmActionView(_do), ephemeral=True, delete_after=MSG_TTL)
 
-    @discord.ui.button(label="เช็คเครื่อง", emoji="🧊", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_phone_check")
+    @discord.ui.button(label="เช็คเครื่อง", emoji="🧊", style=discord.ButtonStyle.secondary, row=2, custom_id="btn_phone_check")
     async def btn_phone_check(self, interaction, button):
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
@@ -3317,7 +3309,7 @@ class ControlView(discord.ui.View):
     async def btn_map(self, interaction, button):
         await interaction.response.send_modal(MapModal())
 
-    @discord.ui.button(label="AutoExec", emoji="📂", style=discord.ButtonStyle.secondary, row=2, custom_id="btn_check_exec")
+    @discord.ui.button(label="AutoExec", emoji="📂", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_check_exec")
     async def btn_check_exec(self, interaction, button):
         path = normalize_path(cfg_get(CFG, "autoexec_path"))
         who = interaction.user.name
@@ -3390,15 +3382,15 @@ class ControlView(discord.ui.View):
             f"• หรือใช้ **⚙️ ตั้งค่า** แก้ path เป็นโฟลเดอร์ที่มีอยู่"
         )
 
-    @discord.ui.button(label="เพิ่มสคริปต์", emoji="📝", style=discord.ButtonStyle.success, row=2, custom_id="btn_add_script")
+    @discord.ui.button(label="เพิ่มสคริปต์", emoji="📝", style=discord.ButtonStyle.success, row=1, custom_id="btn_add_script")
     async def btn_add_script(self, interaction, button):
         await interaction.response.send_modal(AddScriptModal())
 
-    @discord.ui.button(label="ลบสคริปต์", emoji="❌", style=discord.ButtonStyle.danger, row=2, custom_id="btn_del_script")
+    @discord.ui.button(label="ลบสคริปต์", emoji="❌", style=discord.ButtonStyle.danger, row=1, custom_id="btn_del_script")
     async def btn_del_script(self, interaction, button):
         await interaction.response.send_modal(DeleteScriptModal())
 
-    @discord.ui.button(label="ตั้งค่า", emoji="⚙️", style=discord.ButtonStyle.secondary, row=2, custom_id="btn_settings")
+    @discord.ui.button(label="ตั้งค่า", emoji="⚙️", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_settings")
     async def btn_settings(self, interaction, button):
         await interaction.response.send_modal(SettingsModal())
 
@@ -3441,7 +3433,7 @@ class ControlView(discord.ui.View):
             f"⚠️ ต้องการล้างประวัติ {len(REJOIN_HISTORY)} รายการจริงหรือไม่? (กู้คืนไม่ได้)",
             view=ConfirmActionView(_do), ephemeral=True, delete_after=MSG_TTL)
 
-    @discord.ui.button(label="รีบูตเครื่อง", emoji="🔌", style=discord.ButtonStyle.danger, row=3, custom_id="btn_reboot")
+    @discord.ui.button(label="รีบูตเครื่อง", emoji="🔌", style=discord.ButtonStyle.danger, row=4, custom_id="btn_reboot")
     async def btn_reboot(self, interaction, button):
         await interaction.response.send_message(
             "⚠️ ต้องการรีสตาร์ตมือถือจริงหรือไม่?", view=RebootConfirmView(), ephemeral=True, delete_after=MSG_TTL)
@@ -3935,7 +3927,7 @@ class Monitor:
 
             channel = monitor.get_channel()
             if channel:
-                # ลบประกาศอัปเดตค้างจากเวอร์ชันเก่า เฉพาะข้อความของบอทตัวนี้
+
                 await cleanup_legacy_update_notices(channel, bot.user.id)
                 start_msg = "🟢 เริ่มเดินระบบเฝ้าจอ Auto Rejoin แล้ว!"
                 note = STATE.pop("update_note", "")
@@ -4224,8 +4216,8 @@ def rollback_update():
     return True, f"ย้อนกลับเป็นเวอร์ชันก่อนหน้า ({_sha256(old)[:8]}) และบล็อกเวอร์ชันที่ล้ม ({_sha256(bad)[:8] if bad else '-'})"
 
 def _notify_update(cfg, text):
-    # ไม่ส่งข้อความแจ้งอัปเดตแยกในห้อง Discord เพื่อไม่ให้มีข้อความค้างจาก
-    # updater ที่ทำงานแบบ standalone; รายละเอียดจะถูกแสดงใน Dashboard ถาวรตอนบอทเริ่ม
+
+
     try:
         logger.info("[UPDATE] จะนำข้อความอัปเดตไปแสดงใน Dashboard: %s", " ".join(str(text).split()))
     except Exception:
@@ -4321,7 +4313,6 @@ def boot_script_installed():
         return False
 
 def get_termux_boot_status():
-    """คืนสถานะ Termux:Boot จากแอป, boot script และโหมดรันของโปรเซสปัจจุบัน"""
     app_installed = bool(termux_boot_app_installed())
     script_installed = bool(boot_script_installed())
     service_mode = bool(HEADLESS[0] or "--service" in sys.argv)
