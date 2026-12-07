@@ -1311,6 +1311,37 @@ def _read_cpu_samples():
             return lines[0], lines[1]
     return None
 
+def _read_device_temp():
+    try:
+        import glob as _g
+        temps = []
+        for p in _g.glob("/sys/class/thermal/thermal_zone*/temp"):
+            try:
+                with open(p, "r") as f:
+                    v = int(f.readline().strip())
+                if v > 0:
+                    temps.append(v / 1000.0 if v > 1000 else float(v))
+            except (OSError, ValueError):
+                continue
+        if temps:
+            return round(max(temps), 1)
+        out = run_root_text(
+            "for z in /sys/class/thermal/thermal_zone*/temp; do "
+            "[ -r \"$z\" ] && cat \"$z\" 2>/dev/null; done", timeout=8)
+        vals = []
+        for ln in out.split():
+            try:
+                v = int(ln)
+                if v > 0:
+                    vals.append(v / 1000.0 if v > 1000 else float(v))
+            except ValueError:
+                continue
+        if vals:
+            return round(max(vals), 1)
+    except Exception:
+        pass
+    return 0.0
+
 def _txt_bar(pct, width=8):
     try:
         pct = max(0.0, min(100.0, float(pct)))
@@ -1363,6 +1394,9 @@ def get_discord_embed(dev_name, is_paused, info=None):
     except Exception:
         uptime_hrs = 0.0
 
+    device_temp = _read_device_temp()
+    latency_ms = int(STATE.get("latency_ms", 0) or 0)
+
     if (STATE.get("bot_unresponsive") or STATE.get("net_dropped")
             or STATE.get("probe_fail", 0) >= PROBE_FAIL_ALERT):
         color = 0xED4245
@@ -1401,20 +1435,22 @@ def get_discord_embed(dev_name, is_paused, info=None):
         inline=False,
     )
 
+    latency_text = f"  ·  Latency `{latency_ms}ms`" if latency_ms > 0 else ""
     embed.add_field(
         name="📱  DEVICE & BOT",
-        value=(f"**Device**  `{dev_name}`  ·  เปิดเครื่องมา `{uptime_hrs}` ชม.\n"
-               f"**Bot Version**  `v{BOT_VERSION}`  ·  ข้อความหมดอายุ `{MSG_TTL}s`\n"
-               f"**Dashboard**  คงอยู่ถาวร"),
+        value=(f"**Device**  `{dev_name}`  ·  เปิดเครื่องมา `{uptime_hrs}` ชม.{latency_text}\n"
+               f"**Bot Version**  `v{BOT_VERSION}`"),
         inline=False,
     )
 
     cpu_bar = _txt_bar(cpu_usage, 12)
     ram_bar = _txt_bar(mem_usage_pct, 12)
+    temp_bar = _txt_bar(min(100.0, device_temp), 12)
+    temp_text = (f"\nTEMP `{temp_bar}`  **{device_temp:.1f}°C**" if device_temp > 0 else "")
     embed.add_field(
         name="📊  DEVICE HEALTH",
         value=(f"CPU  `{cpu_bar}`  **{cpu_usage:.1f}%**\n"
-               f"RAM  `{ram_bar}`  **{mem_usage_pct:.1f}%**  ·  ว่าง `{mem_avail_pct:.1f}%`"),
+               f"RAM  `{ram_bar}`  **{mem_usage_pct:.1f}%**  ·  ว่าง `{mem_avail_pct:.1f}%`{temp_text}"),
         inline=False,
     )
 
@@ -1425,7 +1461,7 @@ def get_discord_embed(dev_name, is_paused, info=None):
             inline=False,
         )
 
-    embed.set_footer(text=f"ROBLOX AUTO BOT  •  v{BOT_VERSION}  •  Alerts auto-delete {MSG_TTL}s  •  Dashboard stays")
+    embed.set_footer(text=f"ROBLOX AUTO BOT  •  v{BOT_VERSION}")
     return embed
 
 
@@ -2831,59 +2867,6 @@ class MapModal(discord.ui.Modal, title='ตั้งค่าเปลี่ย�
         spawn(do_rejoin(interaction.channel, f"✅ เปลี่ยนเป็นแมพ `{pid}` เสร็จสิ้น",
                         f"เปลี่ยนแมพโดย {interaction.user.name}", force=True))
 
-class AddScriptModal(discord.ui.Modal, title='📝 เพิ่มสคริปต์ฟาร์ม'):
-    filename_input = discord.ui.TextInput(label='ชื่อไฟล์ (.lua, .txt, .json)', placeholder='เช่น farm.lua หรือ config.txt', required=True, max_length=60)
-    script_input = discord.ui.TextInput(label='โค้ดสคริปต์ / เนื้อหาไฟล์', style=discord.TextStyle.paragraph, placeholder='loadstring(...) หรือข้อความ', required=True, max_length=4000)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if not is_authorized(interaction.user.id):
-            return await interaction.response.send_message("⛔ ไม่มีสิทธิ์", ephemeral=True, delete_after=MSG_TTL)
-        path = normalize_path(cfg_get(CFG, "autoexec_path"))
-        filename = clean_filename(self.filename_input.value)
-        if not filename:
-            return await interaction.response.send_message("❌ ชื่อไฟล์ไม่ถูกต้อง (รองรับ .lua, .txt, .json, .cfg, .ini)", ephemeral=True, delete_after=MSG_TTL)
-        if not valid_path(path):
-            return await interaction.response.send_message("❌ โฟลเดอร์ไม่ถูกต้อง", ephemeral=True, delete_after=MSG_TTL)
-
-        await interaction.response.defer(ephemeral=True)
-        audit(interaction, f"add_script file={filename}")
-        file_path = f"{path}/{filename}"
-        encoded = base64.b64encode(self.script_input.value.encode('utf-8')).decode('ascii')
-        qd, qf = shlex.quote(path), shlex.quote(file_path)
-        cmd = (f"mkdir -p {qd} && echo {encoded} | base64 -d > {qf} "
-               f"&& [ -s {qf} ] && echo OK || echo FAIL")
-        res = await aroot(cmd)
-        if res.strip() != "OK":
-            log(f"เพิ่มสคริปต์ไม่สำเร็จ: {filename}", RED)
-            add_history("Script Failed", f"{filename}: เขียนไฟล์ไม่สำเร็จ โดย {interaction.user.name}")
-            return await interaction.followup.send(f"❌ เขียน `{filename}` ไม่สำเร็จ (ตรวจสิทธิ์ root / path)", ephemeral=True, delete_after=MSG_TTL)
-        add_history("Script Added", f"{filename} → {path}")
-        await interaction.followup.send(f"✅ สร้าง `{filename}` สำเร็จ!", ephemeral=True, delete_after=MSG_TTL)
-        log(f"เพิ่มสคริปต์: {filename}", GREEN)
-
-class DeleteScriptModal(discord.ui.Modal, title='🗑️ ลบสคริปต์ฟาร์ม'):
-    filename_input = discord.ui.TextInput(label='ชื่อไฟล์ (รวมนามสกุล)', placeholder='เช่น farm.lua หรือ config.txt', required=True, max_length=60)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if not is_authorized(interaction.user.id):
-            return await interaction.response.send_message("⛔ ไม่มีสิทธิ์", ephemeral=True, delete_after=MSG_TTL)
-        path = normalize_path(cfg_get(CFG, "autoexec_path"))
-        filename = clean_filename(self.filename_input.value)
-        if not filename or not valid_path(path):
-            return await interaction.response.send_message("❌ ไม่ถูกต้อง", ephemeral=True, delete_after=MSG_TTL)
-
-        await interaction.response.defer(ephemeral=True)
-        audit(interaction, f"del_script file={filename}")
-        q = shlex.quote(f"{path}/{filename}")
-        res = await aroot(f"if [ -f {q} ]; then rm -f {q} && echo OK; else echo FAIL; fi")
-        if res.strip() == 'OK':
-            add_history("Script Deleted", f"{filename} → {path}")
-            await interaction.followup.send(f"🗑️ ลบ `{filename}` แล้ว!", ephemeral=True, delete_after=MSG_TTL)
-            log(f"ลบสคริปต์: {filename}", YELLOW)
-        else:
-            add_history("Script Delete Failed", f"{filename}: ไม่พบไฟล์ โดย {interaction.user.name}")
-            await interaction.followup.send(f"❌ ไม่พบ `{filename}`", ephemeral=True, delete_after=MSG_TTL)
-
 class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการตั้งค่า (Settings)'):
     def __init__(self):
         super().__init__()
@@ -3309,87 +3292,6 @@ class ControlView(discord.ui.View):
     async def btn_map(self, interaction, button):
         await interaction.response.send_modal(MapModal())
 
-    @discord.ui.button(label="AutoExec", emoji="📂", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_check_exec")
-    async def btn_check_exec(self, interaction, button):
-        path = normalize_path(cfg_get(CFG, "autoexec_path"))
-        who = interaction.user.name
-        await interaction.response.defer()
-
-        if not path:
-            add_history("Check AutoExec", f"โดย {who}: ยังไม่ได้ตั้งค่า AutoExec Path")
-            return await _followup_temp(interaction, "❌ ยังไม่ได้ตั้งค่า AutoExec Path")
-        if not valid_path(path):
-            add_history("Check AutoExec", f"โดย {who}: Path ไม่ถูกต้อง ({path})")
-            return await _followup_temp(interaction, 
-                f"❌ Path ไม่ถูกต้อง: `{path}`\n"
-                f"💡 ต้องขึ้นต้นด้วย `/sdcard`, `/storage`, `/mnt/sdcard`, `/data/media` หรือ `/data/local/tmp`"
-            )
-
-        q = shlex.quote(path)
-        script = (
-            f'echo "TARGET:{path}"; '
-            f'if [ -d {q} ]; then echo "STATUS:FOUND"; '
-            f'  echo "---LS---"; ls -la {q} 2>&1 | head -60; echo "---ENDLS---"; '
-            f'elif [ -e {q} ]; then echo "STATUS:NOT_DIR"; '
-            f'else echo "STATUS:NOT_FOUND"; '
-            f'  P=$(dirname {q}); '
-            f'  if [ -d "$P" ]; then echo "PARENT:FOUND:$P"; '
-            f'    echo "---PARENTLS---"; ls -1 "$P" 2>&1 | head -15; echo "---ENDPARENT---"; '
-            f'  else echo "PARENT:NOT_FOUND:$P"; '
-            f'  fi; '
-            f'fi'
-        )
-        res = await aroot(script)
-
-        if "STATUS:FOUND" in res:
-            files = ""
-            if "---LS---" in res and "---ENDLS---" in res:
-                files = res.split("---LS---")[1].split("---ENDLS---")[0].strip()
-            lines = [ln for ln in files.splitlines() if not re.search(r"\s\.{1,2}\s*$", ln)]
-            body = "\n".join(lines) if lines else "(ว่างเปล่า)"
-            msg = f"📂 **พบโฟลเดอร์** `{path}`\n```\n{body[:1600]}\n```"
-            if len(lines) <= 1:
-                msg += "\n\n💡 กด **📝 เพิ่มสคริปต์** เพื่อสร้างไฟล์ (โฟลเดอร์ถูกสร้างให้อัตโนมัติ)"
-            names = [ln.split()[-1] for ln in lines if ln.split() and not ln.startswith("total")]
-            listing = (": " + ", ".join(names[:8]) + (" ..." if len(names) > 8 else "")) if names else ""
-            add_history("Check AutoExec", f"โดย {who}: พบโฟลเดอร์ {path} ({len(names)} รายการ{listing})")
-            return await _followup_temp(interaction, msg)
-
-        if "STATUS:NOT_DIR" in res:
-            add_history("Check AutoExec", f"โดย {who}: {path} มีอยู่แต่ไม่ใช่โฟลเดอร์")
-            return await _followup_temp(interaction, 
-                f"⚠️ `{path}` มีอยู่แต่ **ไม่ใช่โฟลเดอร์**\n"
-                f"💡 ลองแก้ path ใน **⚙️ ตั้งค่า**"
-            )
-
-        extra = ""
-        if "PARENT:FOUND:" in res:
-            p = res.split("PARENT:FOUND:")[1].split("\n")[0].strip()
-            pc = ""
-            if "---PARENTLS---" in res and "---ENDPARENT---" in res:
-                pc = res.split("---PARENTLS---")[1].split("---ENDPARENT---")[0].strip()
-            extra = f"\n\n📁 **โฟลเดอร์แม่:** `{p}`\n```\n{pc[:800]}\n```"
-        elif "PARENT:NOT_FOUND:" in res:
-            p = res.split("PARENT:NOT_FOUND:")[1].split("\n")[0].strip()
-            extra = f"\n\n❌ โฟลเดอร์แม่ก็ไม่มี: `{p}`"
-
-        parent_note = "โฟลเดอร์แม่มีอยู่" if "PARENT:FOUND:" in res else "โฟลเดอร์แม่ก็ไม่มี"
-        add_history("Check AutoExec", f"โดย {who}: ไม่พบโฟลเดอร์ {path} ({parent_note})")
-        await _followup_temp(interaction, 
-            f"❌ **ไม่พบโฟลเดอร์** `{path}`{extra}\n\n"
-            f"💡 **วิธีสร้าง:**\n"
-            f"• กดปุ่ม **📝 เพิ่มสคริปต์** (จะสร้างโฟลเดอร์ให้อัตโนมัติ)\n"
-            f"• หรือใช้ **⚙️ ตั้งค่า** แก้ path เป็นโฟลเดอร์ที่มีอยู่"
-        )
-
-    @discord.ui.button(label="เพิ่มสคริปต์", emoji="📝", style=discord.ButtonStyle.success, row=1, custom_id="btn_add_script")
-    async def btn_add_script(self, interaction, button):
-        await interaction.response.send_modal(AddScriptModal())
-
-    @discord.ui.button(label="ลบสคริปต์", emoji="❌", style=discord.ButtonStyle.danger, row=1, custom_id="btn_del_script")
-    async def btn_del_script(self, interaction, button):
-        await interaction.response.send_modal(DeleteScriptModal())
-
     @discord.ui.button(label="ตั้งค่า", emoji="⚙️", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_settings")
     async def btn_settings(self, interaction, button):
         await interaction.response.send_modal(SettingsModal())
@@ -3589,7 +3491,7 @@ class Monitor:
             "key_hits": 0, "key_active": False, "key_since": 0.0, "last_key_alert": 0.0,
             "key_msgs": [], "hang_count": 0, "cpu_last": None,
             "phone_freeze_hits": 0, "phone_test_at": 0.0, "phone_alert_at": 0.0, "cap_fail": 0,
-            "phone_pass_streak": 0,
+            "phone_pass_streak": 0, "latency_ms": 0,
             "mode_discord": self.use_discord, "session_start": now,
         })
         reset_dash_state()
@@ -3857,6 +3759,12 @@ class Monitor:
         if not self.bot:
             return
         try:
+            try:
+                lat = self.bot.latency
+                if lat is not None and not (isinstance(lat, float) and math.isnan(lat)):
+                    STATE["latency_ms"] = max(0, int(round(lat * 1000)))
+            except Exception:
+                pass
             boot = await asyncio.to_thread(get_termux_boot_status)
             boot_label = "ON" if boot.get("enabled") else "NOT SET"
             activity = discord.Activity(
