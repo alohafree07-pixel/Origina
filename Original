@@ -1387,12 +1387,13 @@ def get_discord_embed(dev_name, is_paused, info=None):
     except Exception:
         mem_total_gb = mem_avail_pct = mem_usage_pct = 0.0
 
-    try:
-        with open("/proc/uptime", "r", encoding="utf-8") as f:
-            up_sec = float(f.readline().split()[0])
-        uptime_hrs = round(up_sec / 3600, 2)
-    except Exception:
-        uptime_hrs = 0.0
+    ram_peak = STATE.get("ram_peak_pct", 0.0)
+    if mem_usage_pct > ram_peak:
+        STATE["ram_peak_pct"] = mem_usage_pct
+        ram_peak = mem_usage_pct
+
+    game_start = STATE.get("game_start_time", 0.0)
+    game_runtime_hrs = round((time.time() - game_start) / 3600, 2) if game_start > 0 else 0.0
 
     device_temp = _read_device_temp()
     latency_ms = int(STATE.get("latency_ms", 0) or 0)
@@ -1435,14 +1436,6 @@ def get_discord_embed(dev_name, is_paused, info=None):
         inline=False,
     )
 
-    latency_text = f"  ·  Latency `{latency_ms}ms`" if latency_ms > 0 else ""
-    embed.add_field(
-        name="📱  DEVICE & BOT",
-        value=(f"**Device**  `{dev_name}`  ·  เปิดเครื่องมา `{uptime_hrs}` ชม.{latency_text}\n"
-               f"**Bot Version**  `v{BOT_VERSION}`"),
-        inline=False,
-    )
-
     cpu_bar = _txt_bar(cpu_usage, 12)
     ram_bar = _txt_bar(mem_usage_pct, 12)
     temp_bar = _txt_bar(min(100.0, device_temp), 12)
@@ -1450,7 +1443,15 @@ def get_discord_embed(dev_name, is_paused, info=None):
     embed.add_field(
         name="📊  DEVICE HEALTH",
         value=(f"CPU  `{cpu_bar}`  **{cpu_usage:.1f}%**\n"
-               f"RAM  `{ram_bar}`  **{mem_usage_pct:.1f}%**  ·  ว่าง `{mem_avail_pct:.1f}%`{temp_text}"),
+               f"RAM  `{ram_bar}`  **{mem_usage_pct:.1f}%**  (พีค `{ram_peak:.1f}%`){temp_text}"),
+        inline=False,
+    )
+
+    latency_text = f"  ·  Latency `{latency_ms}ms`" if latency_ms > 0 else ""
+    embed.add_field(
+        name="📱  DEVICE & BOT",
+        value=(f"**Device**  `{dev_name}`  ·  เกมรัน `{game_runtime_hrs}` ชม.{latency_text}\n"
+               f"**Bot Version**  `v{BOT_VERSION}`"),
         inline=False,
     )
 
@@ -2811,6 +2812,7 @@ async def do_rejoin(channel, done_message, reason="ไม่ระบุสา�
             STATE["key_hits"] = 0
             STATE["key_active"] = False
             STATE["last_key_alert"] = 0.0
+            STATE["ram_peak_pct"] = 0.0
             await delete_key_messages()
 
     touch_heartbeat()
@@ -3491,7 +3493,7 @@ class Monitor:
             "key_hits": 0, "key_active": False, "key_since": 0.0, "last_key_alert": 0.0,
             "key_msgs": [], "hang_count": 0, "cpu_last": None,
             "phone_freeze_hits": 0, "phone_test_at": 0.0, "phone_alert_at": 0.0, "cap_fail": 0,
-            "phone_pass_streak": 0, "latency_ms": 0,
+            "phone_pass_streak": 0, "latency_ms": 0, "ram_peak_pct": 0.0,
             "mode_discord": self.use_discord, "session_start": now,
         })
         reset_dash_state()
