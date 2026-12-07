@@ -1,6 +1,7 @@
 import os
 import sys
 import time
+import threading
 import json
 import subprocess
 import asyncio
@@ -157,7 +158,7 @@ REJOIN_HARD_TIMEOUT_EXTRA = 150
 FATAL_CONFIRM = 3
 FATAL_RETRY_SECONDS = 1800
 KEY_PANEL_CONFIRM = 2
-BOT_VERSION = "2.0.0"
+BOT_VERSION = "2.0.1"
 MSG_TTL = 60  # ทุกข้อความที่บอทส่งจะถูกลบอัตโนมัติภายใน 60 วินาที
 
 DC_BACKOFF_BASE = 5
@@ -1412,7 +1413,7 @@ def get_discord_embed(dev_name, is_paused, info=None):
         inline=False,
     )
     embed.add_field(name="📱 DEVICE", value=f"`{dev_name}`\nเปิดเครื่องมา `{uptime_hrs}` ชม.", inline=True)
-    embed.add_field(name="🤖 BOT VERSION", value=f"`v{BOT_VERSION}`\nข้อความหมดอายุ `{MSG_TTL}s`", inline=True)
+    embed.add_field(name="🤖 BOT VERSION", value=f"`v{BOT_VERSION}`\nข้อความทั่วไปหมดอายุ `{MSG_TTL}s`\nDashboard คงอยู่ถาวร", inline=True)
 
     boot_value = (
         f"**ภาพรวม:** {boot_state}\n"
@@ -1429,7 +1430,7 @@ def get_discord_embed(dev_name, is_paused, info=None):
     if info.get("data"):
         embed.add_field(name="📁 STORAGE", value=str(info["data"])[:1000], inline=False)
 
-    embed.set_footer(text=f"ROBLOX AUTO BOT  •  v{BOT_VERSION}  •  Auto-delete {MSG_TTL}s")
+    embed.set_footer(text=f"ROBLOX AUTO BOT  •  v{BOT_VERSION}  •  Alerts auto-delete {MSG_TTL}s  •  Dashboard stays")
     return embed
 
 
@@ -2110,9 +2111,14 @@ async def _dc_pace():
     if slot > now:
         await asyncio.sleep(slot - now)
 
-async def _safe_send(channel, critical=False, **kwargs):
-    # บังคับ TTL ที่จุดส่งกลาง เพื่อไม่ให้ข้อความใดหลุดจากกฎ 60 วินาที
-    kwargs["delete_after"] = MSG_TTL
+async def _safe_send(channel, critical=False, persistent=False, **kwargs):
+    """ส่งข้อความทั่วไปให้หมดอายุใน 60 วินาที ยกเว้น Dashboard ที่ต้องคงอยู่"""
+    if persistent:
+        # Dashboard เป็นข้อความควบคุมหลัก: ห้ามตั้ง delete_after
+        kwargs.pop("delete_after", None)
+    else:
+        # บังคับ TTL ที่จุดส่งกลาง ป้องกันข้อความแจ้งเตือนหลุดกฎ
+        kwargs["delete_after"] = MSG_TTL
     if not await _dc_gate(critical):
         return None
     for attempt in range(DC_SEND_RETRIES):
@@ -2161,7 +2167,8 @@ def split_discord_text(text, limit=1800, max_chunks=DC_MAX_CHUNKS):
         chunks[-1] = chunks[-1][:max(1, cut - 40)] + "\n… (ตัดข้อความที่ยาวเกิน)"
     return chunks
 
-async def discord_send_text(channel, text, mention=False, temp=False, critical=False, user_ids=None):
+async def discord_send_text(channel, text, mention=False, temp=False, critical=False,
+                            user_ids=None, on_sent=None):
     if channel is None:
         return 0
     text = str(text or "").strip()
@@ -2184,10 +2191,14 @@ async def discord_send_text(channel, text, mention=False, temp=False, critical=F
     sent = 0
     for c in chunks:
         kwargs = dict(content=c, allowed_mentions=allowed)
-        if temp:
-            kwargs["delete_after"] = MSG_TTL
-        if await _safe_send(channel, critical=critical, **kwargs) is None:
+        msg = await _safe_send(channel, critical=critical, **kwargs)
+        if msg is None:
             break
+        if on_sent is not None:
+            try:
+                on_sent(msg)
+            except Exception as e:
+                logger.warning("ตั้งเวลาลบข้อความ Discord ไม่สำเร็จ: %r", e)
         sent += 1
     return sent
 
@@ -2219,6 +2230,46 @@ def send_to_discord(text, mention=False, temp=False, critical=False, wait=True, 
         logger.warning(f"send_to_discord ล้มเหลว: {e!r}")
         return False
 
+def _schedule_standalone_discord_delete(bot_token, channel_id, message_id, delay=MSG_TTL):
+    """ตั้งเวลาลบข้อความผ่าน Discord REST API (ใช้ได้แม้ event loop ปิดแล้ว)"""
+    def _delete():
+        url = (f"https://discord.com/api/v10/channels/{int(channel_id)}"
+               f"/messages/{int(message_id)}")
+        for attempt in range(3):
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "Authorization": f"Bot {bot_token}",
+                    "User-Agent": f"DiscordBot (rbbot, {BOT_VERSION})",
+                },
+                method="DELETE",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15):
+                    pass
+                return
+            except urllib.error.HTTPError as e:
+                if e.code == 404:  # ถูกลบไปแล้ว ไม่ต้องทำซ้ำ
+                    return
+                if e.code == 429 and attempt < 2:
+                    try:
+                        wait = float(e.headers.get("Retry-After", "1"))
+                    except (TypeError, ValueError):
+                        wait = 1.0
+                    time.sleep(max(0.5, min(wait, 10.0)))
+                    continue
+                logger.warning("ลบข้อความ Discord แบบ standalone ไม่สำเร็จ (HTTP %s)", e.code)
+                return
+            except Exception as e:
+                logger.warning("ลบข้อความ Discord แบบ standalone ไม่สำเร็จ: %r", e)
+                return
+
+    timer = threading.Timer(max(1, float(delay)), _delete)
+    # ไม่เป็น daemon เพื่อให้ข้อความที่ส่งจากคำสั่ง --send ถูกลบ แม้โปรแกรมหลักจบแล้ว
+    timer.daemon = False
+    timer.start()
+
+
 def send_message_standalone(cfg, text, mention=False):
     miss = discord_missing_items(cfg)
     if miss:
@@ -2232,8 +2283,14 @@ def send_message_standalone(cfg, text, mention=False):
             if not hasattr(channel, "send"):
                 raise TypeError("ห้องนี้ส่งข้อความไม่ได้ (ไม่ใช่ห้องข้อความ)")
             reset_dc_backoff()
-            return await discord_send_text(channel, text, mention=mention, critical=True,
-                                           user_ids=cfg.get("allowed_users"))
+            channel_id = int(cfg["channel_id"])
+            token = cfg["bot_token"]
+            return await discord_send_text(
+                channel, text, mention=mention, critical=True,
+                user_ids=cfg.get("allowed_users"),
+                on_sent=lambda msg: _schedule_standalone_discord_delete(
+                    token, channel_id, msg.id, MSG_TTL),
+            )
         finally:
             try:
                 await client.close()
@@ -2330,6 +2387,37 @@ async def _get_dash_msg(channel):
         logger.warning(f"ดึงข้อความรายงานเดิมไม่สำเร็จ: {e!r}")
         return None, False
 
+async def cleanup_legacy_update_notices(channel, bot_user_id):
+    """เก็บกวาดข้อความแจ้งอัปเดตเก่าจากบอทตัวเอง โดยไม่แตะ Dashboard"""
+    markers = ("อัปเดตไฟล์", "อัปเดตถอน", "ย้อนกลับเวอร์ชัน")
+    try:
+        async for msg in channel.history(limit=100):
+            if getattr(getattr(msg, "author", None), "id", None) != bot_user_id:
+                continue
+            body = str(getattr(msg, "content", "") or "")
+            if not any(marker in body for marker in markers):
+                continue
+            # ข้อความแจ้งอัปเดตเก่าจาก standalone ไม่มีตัวตั้งเวลาลบที่ทำงานต่อ
+            # จึงลบข้อความที่เกิน 60 วินาทีทันที ส่วนข้อความใหม่ให้ลบเมื่อครบเวลา
+            age = max(0.0, (discord.utils.utcnow() - msg.created_at).total_seconds())
+            remaining = MSG_TTL - age
+            if remaining <= 0:
+                await msg.delete()
+            else:
+                async def _delete_later(target=msg, delay=remaining):
+                    await asyncio.sleep(delay)
+                    try:
+                        await target.delete()
+                    except (discord.NotFound, discord.Forbidden):
+                        pass
+                    except Exception as exc:
+                        logger.warning("ลบข้อความแจ้งอัปเดตเก่าไม่สำเร็จ: %r", exc)
+                spawn(_delete_later())
+    except discord.Forbidden:
+        logger.info("ข้ามการเก็บกวาดข้อความแจ้งอัปเดต: ไม่มีสิทธิ์อ่านประวัติห้อง")
+    except Exception as e:
+        logger.warning("เก็บกวาดข้อความแจ้งอัปเดตเก่าไม่สำเร็จ: %r", e)
+
 def _format_auto_rejoin_text():
     auto_rejoin_hrs = float(cfg_get(CFG, 'auto_rejoin_hours'))
     if auto_rejoin_hrs <= 0:
@@ -2384,23 +2472,7 @@ async def _send_bot_report_impl(channel, message="", include_screenshot=False):
 
         async with _loop_lock(DASH, "lock"):
             msg, gone = await _get_dash_msg(channel)
-            # หมุนข้อความ Dashboard ก่อนครบ 60 วินาที เพื่อให้ตัวใหม่มีอายุเต็มรอบ
-            # และไม่มีข้อความ Dashboard ถาวรหลุดจากกฎ auto-delete
-            created_at = float(DASH.get("created_at", 0.0) or 0.0)
-            if msg and (created_at <= 0 or time.time() - created_at >= MSG_TTL - 5):
-                try:
-                    await _dc_pace()
-                    await msg.delete()
-                    dc_note_success()
-                except discord.NotFound:
-                    pass
-                except Exception as e:
-                    dc_note_failure(e)
-                    logger.warning("หมุน Dashboard เดิมไม่สำเร็จ: %r", e)
-                    return
-                DASH["msg"] = None
-                msg = None
-                gone = True
+            # Dashboard เป็นข้อความถาวร: แก้ไขข้อความเดิม ห้ามลบหรือกำหนด delete_after
             if msg:
                 try:
                     kwargs = dict(content=content, embed=embed, view=view)
@@ -2422,9 +2494,12 @@ async def _send_bot_report_impl(channel, message="", include_screenshot=False):
                 return
 
             if img_bytes:
-                new_msg = await _safe_send(channel, content=content, embed=embed, file=make_file(), view=view)
+                new_msg = await _safe_send(
+                    channel, persistent=True, content=content, embed=embed,
+                    file=make_file(), view=view)
             else:
-                new_msg = await _safe_send(channel, content=content, embed=embed, view=view)
+                new_msg = await _safe_send(
+                    channel, persistent=True, content=content, embed=embed, view=view)
             if new_msg:
                 DASH["msg"] = new_msg
                 DASH["created_at"] = time.time()
@@ -3860,6 +3935,8 @@ class Monitor:
 
             channel = monitor.get_channel()
             if channel:
+                # ลบประกาศอัปเดตค้างจากเวอร์ชันเก่า เฉพาะข้อความของบอทตัวนี้
+                await cleanup_legacy_update_notices(channel, bot.user.id)
                 start_msg = "🟢 เริ่มเดินระบบเฝ้าจอ Auto Rejoin แล้ว!"
                 note = STATE.pop("update_note", "")
                 if note:
@@ -4088,6 +4165,9 @@ def _validate_update(data):
     if ("def main():" not in text or "--service" not in text or "if __name__" not in text
             or "BOT_VERSION" not in text or "get_termux_boot_status" not in text
             or 'kwargs["delete_after"] = MSG_TTL' not in text
+            or "persistent=True" not in text
+            or "cleanup_legacy_update_notices" not in text
+            or "_schedule_standalone_discord_delete" not in text
             or "discord_dashboard_refresh" not in text
             or "refresh_discord_presence" not in text):
         return "ไม่ใช่ไฟล์บอทที่ถูกต้อง"
@@ -4144,9 +4224,10 @@ def rollback_update():
     return True, f"ย้อนกลับเป็นเวอร์ชันก่อนหน้า ({_sha256(old)[:8]}) และบล็อกเวอร์ชันที่ล้ม ({_sha256(bad)[:8] if bad else '-'})"
 
 def _notify_update(cfg, text):
+    # ไม่ส่งข้อความแจ้งอัปเดตแยกในห้อง Discord เพื่อไม่ให้มีข้อความค้างจาก
+    # updater ที่ทำงานแบบ standalone; รายละเอียดจะถูกแสดงใน Dashboard ถาวรตอนบอทเริ่ม
     try:
-        if discord_configured(cfg):
-            send_message_standalone(cfg, text, False)
+        logger.info("[UPDATE] จะนำข้อความอัปเดตไปแสดงใน Dashboard: %s", " ".join(str(text).split()))
     except Exception:
         pass
 
