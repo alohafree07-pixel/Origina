@@ -6,7 +6,6 @@ import json
 import subprocess
 import asyncio
 import io
-import base64
 import re
 import shlex
 import shutil
@@ -158,8 +157,11 @@ REJOIN_HARD_TIMEOUT_EXTRA = 150
 FATAL_CONFIRM = 3
 FATAL_RETRY_SECONDS = 1800
 KEY_PANEL_CONFIRM = 2
-BOT_VERSION = "2.1.1"
-MSG_TTL = 60  # ทุกข้อความที่บอทส่งจะถูกลบอัตโนมัติภายใน 60 วินาที
+BOT_VERSION = "2.0.1"
+MSG_TTL = 60
+NOTE_KEEP_SECONDS = 600
+STICKY_NOTE_MARKS = ("⚠️", "🚨", "🔒", "❌")
+BOOT_STATUS_TTL = 300
 
 DC_BACKOFF_BASE = 5
 DC_BACKOFF_MAX = 300
@@ -247,7 +249,6 @@ STATE = {
     "rejoin_per_user": {},
     "last_heartbeat": 0.0,
     "bot_unresponsive": False,
-    "discord_latency_ms": None,
     "probe_fail": 0,
     "auto_paused": False,
     "auto_paused_at": 0.0,
@@ -1312,6 +1313,41 @@ def _read_cpu_samples():
             return lines[0], lines[1]
     return None
 
+def _read_device_temp():
+    temps = []
+
+    def add(v):
+        t = v / 1000.0 if v > 1000 else float(v)
+        if 0 < t <= 125:
+            temps.append(t)
+
+    try:
+        for p in glob.glob("/sys/class/thermal/thermal_zone*/temp"):
+            try:
+                with open(p, "r") as f:
+                    add(int(f.readline().strip()))
+            except (OSError, ValueError):
+                continue
+        if not temps:
+            out = run_root_text(
+                "for z in /sys/class/thermal/thermal_zone*/temp; do "
+                "[ -r \"$z\" ] && cat \"$z\" 2>/dev/null; done", timeout=8)
+            for tok in out.split():
+                try:
+                    add(int(tok))
+                except ValueError:
+                    continue
+    except Exception:
+        pass
+    return round(max(temps), 1) if temps else 0.0
+
+def _read_uptime_hours():
+    try:
+        with open("/proc/uptime", "r") as f:
+            return round(float(f.readline().split()[0]) / 3600, 2)
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
 def _txt_bar(pct, width=8):
     try:
         pct = max(0.0, min(100.0, float(pct)))
@@ -1320,47 +1356,6 @@ def _txt_bar(pct, width=8):
     filled = int(round(pct / 100 * width))
     return "▰" * filled + "▱" * (width - filled)
 
-
-def _read_device_temperature():
-    """Read a useful Android thermal sensor without requiring root; return Celsius or None."""
-    thermal = []
-    for temp_path in glob.glob("/sys/class/thermal/thermal_zone*/temp"):
-        try:
-            zone_dir = os.path.dirname(temp_path)
-            with open(os.path.join(zone_dir, "type"), "r", encoding="utf-8", errors="ignore") as f:
-                sensor_type = f.read().strip().lower()
-            with open(temp_path, "r", encoding="utf-8", errors="ignore") as f:
-                raw = float(f.read().strip())
-            celsius = raw / 1000.0 if abs(raw) >= 1000 else raw
-            if not (-20.0 <= celsius <= 120.0):
-                continue
-            # Prefer CPU/SoC/AP/GPU sensors; generic thermal zones are fallback candidates.
-            preferred = bool(re.search(r"cpu|soc|ap|gpu|tsens|skin", sensor_type))
-            thermal.append((1 if preferred else 0, celsius, sensor_type))
-        except (OSError, ValueError, TypeError):
-            continue
-
-    if thermal:
-        preferred = [item for item in thermal if item[0] == 1]
-        pool = preferred or thermal
-        # Show the hottest relevant system sensor, which is more useful for monitoring.
-        return round(max(pool, key=lambda item: item[1])[1], 1)
-
-    # Android battery temperature is commonly reported in tenths of a degree Celsius.
-    for battery_path in (
-        "/sys/class/power_supply/battery/temp",
-        "/sys/class/power_supply/bms/temp",
-    ):
-        try:
-            with open(battery_path, "r", encoding="utf-8", errors="ignore") as f:
-                raw = float(f.read().strip())
-            celsius = raw / 10.0 if abs(raw) >= 100 else raw
-            if -20.0 <= celsius <= 120.0:
-                return round(celsius, 1)
-        except (OSError, ValueError, TypeError):
-            continue
-    return None
-
 def _rel_ts(ts):
     try:
         ts = int(ts)
@@ -1368,9 +1363,17 @@ def _rel_ts(ts):
         return None
     return f"<t:{ts}:R>" if ts > 0 else None
 
+def _note_line(note):
+    text = str(note).strip().replace("\n", "\n> ")
+    if not text:
+        return ""
+    if text[0].isalnum() or text[0] in "*_`~|>#":
+        return "📝 " + text
+    return text
+
 def get_discord_embed(dev_name, is_paused, info=None):
-    """สร้าง Dashboard แบบสองคอลัมน์ตาม Control Center UI รุ่นใหม่"""
     info = info or {}
+
     cpu_usage = 0.0
     try:
         samples = _read_cpu_samples()
@@ -1392,52 +1395,42 @@ def get_discord_embed(dev_name, is_paused, info=None):
                     mem_total = int(ln.split()[1])
                 elif ln.startswith("MemAvailable:"):
                     mem_avail = int(ln.split()[1])
-        mem_avail_pct = round((mem_avail / mem_total) * 100, 2) if mem_total else 0.0
-        mem_usage_pct = round(100 - mem_avail_pct, 2)
+        mem_avail_pct = round((mem_avail / mem_total) * 100, 1) if mem_total else 0.0
+        mem_usage_pct = round(100 - mem_avail_pct, 1) if mem_total else 0.0
     except Exception:
         mem_avail_pct = mem_usage_pct = 0.0
 
-    try:
-        with open("/proc/uptime", "r", encoding="utf-8") as f:
-            up_sec = float(f.readline().split()[0])
-        uptime_hrs = round(up_sec / 3600, 2)
-    except Exception:
-        uptime_hrs = 0.0
-
-    temperature = _read_device_temperature()
-    latency_ms = info.get("latency_ms")
-    if latency_ms is None:
-        latency_ms = STATE.get("discord_latency_ms")
+    uptime_hrs = _read_uptime_hours()
+    game_start = STATE.get("game_start_time", 0.0)
+    game_runtime_hrs = round((time.time() - game_start) / 3600, 2) if game_start > 0 else 0.0
+    device_temp = _read_device_temp()
+    latency_ms = int(STATE.get("latency_ms", 0) or 0)
 
     if (STATE.get("bot_unresponsive") or STATE.get("net_dropped")
             or STATE.get("probe_fail", 0) >= PROBE_FAIL_ALERT):
-        color = 0xED4245
-        health = "🔴 SYSTEM ALERT"
-    elif is_paused or STATE.get("key_active"):
-        color = 0xFEE75C
-        health = "🟡 SYSTEM ATTENTION"
+        color, health_icon, health_text = 0xED4245, "🔴", "SYSTEM ALERT"
+    elif is_paused or STATE.get("key_active") or any(m in str(info.get("note") or "") for m in STICKY_NOTE_MARKS):
+        color, health_icon, health_text = 0xFEE75C, "🟡", "ATTENTION"
     else:
-        color = 0x57F287
-        health = "🟢 SYSTEM ONLINE"
+        color, health_icon, health_text = 0x5865F2, "🟢", "SYSTEM ONLINE"
 
-    embed = discord.Embed(color=color, timestamp=discord.utils.utcnow())
-    embed.title = "ROBLOX AUTO BOT"
+    embed = discord.Embed(title="ROBLOX AUTO BOT", color=color, timestamp=discord.utils.utcnow())
 
-    status = str(info.get("status") or get_status_text()).strip()
-    desc = health
-    if status:
-        desc += f"\n> {status}"
+    desc = f"{health_icon}  **{health_text}**"
     if is_paused:
         desc += "  `PAUSED`"
-    note = info.get("note")
-    if note:
-        desc += "\n> " + str(note).replace("\n", "\n> ")
+    status = str(info.get("status") or get_status_text())
+    if not status.startswith("🟢"):
+        desc += f"\n> {status}"
+    note_text = _note_line(info.get("note"))
+    if note_text:
+        desc += f"\n\n> {note_text}"
     embed.description = desc[:4000]
 
     last_v = _rel_ts(info.get("last_ts")) or "`ยังไม่เคย`"
     next_v = _rel_ts(info.get("next_ts")) or f"`{info.get('auto', '-') or '-'}`"
     embed.add_field(
-        name="🎮 GAME SESSION",
+        name="🎮  GAME SESSION",
         value=(f"**Place ID**  `{info.get('place', '-') or '-'}`\n"
                f"**Rejoin**  `{info.get('rejoin', 0)}` ครั้ง\n"
                f"**ครั้งล่าสุด**  {last_v}\n"
@@ -1445,28 +1438,27 @@ def get_discord_embed(dev_name, is_paused, info=None):
         inline=True,
     )
 
-    temp_text = f"{temperature:.1f}°C" if temperature is not None else "N/A"
-    temp_bar = _txt_bar(min(100.0, max(0.0, temperature / 85.0 * 100.0)), 12) if temperature is not None else "—"
-    health_value = (
-        f"CPU  `{_txt_bar(cpu_usage, 12)}` **{cpu_usage:.1f}%**\n"
-        f"RAM  `{_txt_bar(mem_usage_pct, 12)}` **{mem_usage_pct:.1f}%** · ว่าง {mem_avail_pct:.1f}%\n"
-        f"TEMP `{temp_bar}` **{temp_text}**"
-    )
-    embed.add_field(name="📊 DEVICE HEALTH", value=health_value, inline=True)
+    health_lines = [
+        f"CPU  `{_txt_bar(cpu_usage, 12)}`  **{cpu_usage:.1f}%**",
+        f"RAM  `{_txt_bar(mem_usage_pct, 12)}`  **{mem_usage_pct:.1f}%**  · ว่าง `{mem_avail_pct:.1f}%`",
+    ]
+    if device_temp > 0:
+        health_lines.append(f"TEMP  `{_txt_bar(device_temp, 12)}`  **{device_temp:.1f}°C**")
+    embed.add_field(name="📊  DEVICE HEALTH", value="\n".join(health_lines), inline=True)
 
-    latency_text = f"{int(latency_ms)}ms" if isinstance(latency_ms, (int, float)) else "กำลังเชื่อมต่อ"
-    device_bot_value = (
-        f"**Device**  `{dev_name}`\n"
-        f"**Bot Version**  `v{BOT_VERSION}`\n"
-        f"เปิดเครื่องมา `{uptime_hrs:.2f}` ชม. · Latency `{latency_text}`"
-    )
-    # Use a full-width row for Device & Bot so the text is no longer squeezed.
-    embed.add_field(name="📱 DEVICE & BOT", value=device_bot_value[:1024], inline=False)
+    device_lines = [
+        f"**Device**  `{dev_name}`",
+        f"**เครื่องเปิดมา**  `{uptime_hrs}` ชม.",
+        f"**เกมรัน**  `{game_runtime_hrs}` ชม.",
+    ]
+    if latency_ms > 0:
+        device_lines.append(f"**Latency**  `{latency_ms}ms`")
+    device_lines.append(f"**Version**  `v{BOT_VERSION}`")
+    embed.add_field(name="📱  DEVICE & BOT", value="\n".join(device_lines), inline=True)
 
-    storage_value = str(info.get("data") or storage_location_text()).splitlines()[0]
-    embed.add_field(name="📁 STORAGE", value=f"`{storage_value[:900]}`", inline=False)
+    embed.add_field(name="📁  STORAGE", value=str(info.get("data") or "-")[:1024], inline=True)
 
-    embed.set_footer(text=f"v{BOT_VERSION}  •  Dashboard updates automatically  •  Alerts auto-delete after {MSG_TTL}s")
+    embed.set_footer(text=f"ROBLOX AUTO BOT  •  v{BOT_VERSION}")
     return embed
 
 async def join_roblox_async(cfg):
@@ -2147,12 +2139,9 @@ async def _dc_pace():
         await asyncio.sleep(slot - now)
 
 async def _safe_send(channel, critical=False, persistent=False, **kwargs):
-    """ส่งข้อความทั่วไปให้หมดอายุใน 60 วินาที ยกเว้น Dashboard ที่ต้องคงอยู่"""
     if persistent:
-        # Dashboard เป็นข้อความควบคุมหลัก: ห้ามตั้ง delete_after
         kwargs.pop("delete_after", None)
     else:
-        # บังคับ TTL ที่จุดส่งกลาง ป้องกันข้อความแจ้งเตือนหลุดกฎ
         kwargs["delete_after"] = MSG_TTL
     if not await _dc_gate(critical):
         return None
@@ -2226,7 +2215,7 @@ async def discord_send_text(channel, text, mention=False, temp=False, critical=F
     sent = 0
     for c in chunks:
         kwargs = dict(content=c, allowed_mentions=allowed)
-        msg = await _safe_send(channel, critical=critical, **kwargs)
+        msg = await _safe_send(channel, critical=critical, persistent=(critical and not temp), **kwargs)
         if msg is None:
             break
         if on_sent is not None:
@@ -2266,7 +2255,6 @@ def send_to_discord(text, mention=False, temp=False, critical=False, wait=True, 
         return False
 
 def _schedule_standalone_discord_delete(bot_token, channel_id, message_id, delay=MSG_TTL):
-    """ตั้งเวลาลบข้อความผ่าน Discord REST API (ใช้ได้แม้ event loop ปิดแล้ว)"""
     def _delete():
         url = (f"https://discord.com/api/v10/channels/{int(channel_id)}"
                f"/messages/{int(message_id)}")
@@ -2284,7 +2272,7 @@ def _schedule_standalone_discord_delete(bot_token, channel_id, message_id, delay
                     pass
                 return
             except urllib.error.HTTPError as e:
-                if e.code == 404:  # ถูกลบไปแล้ว ไม่ต้องทำซ้ำ
+                if e.code == 404:
                     return
                 if e.code == 429 and attempt < 2:
                     try:
@@ -2300,10 +2288,8 @@ def _schedule_standalone_discord_delete(bot_token, channel_id, message_id, delay
                 return
 
     timer = threading.Timer(max(1, float(delay)), _delete)
-    # ไม่เป็น daemon เพื่อให้ข้อความที่ส่งจากคำสั่ง --send ถูกลบ แม้โปรแกรมหลักจบแล้ว
     timer.daemon = False
     timer.start()
-
 
 def send_message_standalone(cfg, text, mention=False):
     miss = discord_missing_items(cfg)
@@ -2377,12 +2363,14 @@ def _cli_send(argv):
     print(("OK: " if ok else "ERROR: ") + info)
     return 0 if ok else 1
 
-DASH = {"msg": None, "lock": None, "shot_time": None, "created_at": 0.0}
+DASH = {"msg": None, "lock": None, "shot_time": None, "created_at": 0.0, "note": "", "note_at": 0.0}
 
 def reset_dash_state():
     DASH["msg"] = None
     DASH["lock"] = None
     DASH["created_at"] = 0.0
+    DASH["note"] = ""
+    DASH["note_at"] = 0.0
 
 def _load_dash_id(channel_id=None):
     try:
@@ -2423,7 +2411,6 @@ async def _get_dash_msg(channel):
         return None, False
 
 async def cleanup_legacy_update_notices(channel, bot_user_id):
-    """เก็บกวาดข้อความแจ้งอัปเดตเก่าจากบอทตัวเอง โดยไม่แตะ Dashboard"""
     markers = ("อัปเดตไฟล์", "อัปเดตถอน", "ย้อนกลับเวอร์ชัน")
     try:
         async for msg in channel.history(limit=100):
@@ -2432,8 +2419,6 @@ async def cleanup_legacy_update_notices(channel, bot_user_id):
             body = str(getattr(msg, "content", "") or "")
             if not any(marker in body for marker in markers):
                 continue
-            # ข้อความแจ้งอัปเดตเก่าจาก standalone ไม่มีตัวตั้งเวลาลบที่ทำงานต่อ
-            # จึงลบข้อความที่เกิน 60 วินาทีทันที ส่วนข้อความใหม่ให้ลบเมื่อครบเวลา
             age = max(0.0, (discord.utils.utcnow() - msg.created_at).total_seconds())
             remaining = MSG_TTL - age
             if remaining <= 0:
@@ -2452,6 +2437,19 @@ async def cleanup_legacy_update_notices(channel, bot_user_id):
         logger.info("ข้ามการเก็บกวาดข้อความแจ้งอัปเดต: ไม่มีสิทธิ์อ่านประวัติห้อง")
     except Exception as e:
         logger.warning("เก็บกวาดข้อความแจ้งอัปเดตเก่าไม่สำเร็จ: %r", e)
+
+def _resolve_dash_note(message):
+    now = time.time()
+    if message:
+        text = str(message)
+        if any(mark in text for mark in STICKY_NOTE_MARKS):
+            DASH["note"], DASH["note_at"] = text, now
+        else:
+            DASH["note"], DASH["note_at"] = "", 0.0
+        return text
+    if DASH.get("note") and now - DASH.get("note_at", 0.0) < NOTE_KEEP_SECONDS:
+        return DASH["note"]
+    return ""
 
 def _format_auto_rejoin_text():
     auto_rejoin_hrs = float(cfg_get(CFG, 'auto_rejoin_hours'))
@@ -2472,22 +2470,16 @@ def _format_auto_rejoin_text():
 async def _send_bot_report_impl(channel, message="", include_screenshot=False):
     if not await _dc_gate(False):
         return
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-    last_rejoin_str = "ยังไม่เคย Rejoin"
-    if STATE.get("last_successful_rejoin", 0.0) > 0:
-        last_rejoin_str = datetime.fromtimestamp(STATE["last_successful_rejoin"]).strftime("%Y-%m-%d %H:%M:%S")
-
-    content = f"-# 🕒 อัปเดตล่าสุด {now_str}"
+    note = _resolve_dash_note(message)
+    content = ""
     auto_hrs = float(cfg_get(CFG, 'auto_rejoin_hours'))
     next_ts = (STATE.get("last_auto_rejoin", 0) + auto_hrs * 3600) if auto_hrs > 0 else 0
     if next_ts <= time.time():
         next_ts = 0
     info = {"place": CFG.get('place_id', ''), "rejoin": STATE['rejoin_total'],
-            "last": last_rejoin_str, "auto": _format_auto_rejoin_text(),
+            "auto": _format_auto_rejoin_text(),
             "last_ts": STATE.get("last_successful_rejoin", 0.0), "next_ts": next_ts,
-            "status": get_status_text(), "note": str(message) if message else "",
-            "latency_ms": STATE.get("discord_latency_ms"),
+            "status": get_status_text(), "note": note,
             "data": storage_report_text().split("\n")[0]}
 
     try:
@@ -2502,13 +2494,10 @@ async def _send_bot_report_impl(channel, message="", include_screenshot=False):
             DASH["shot_time"] = datetime.now().strftime("%H:%M:%S")
         if img_bytes or DASH["shot_time"]:
             embed.set_image(url="attachment://screenshot.png")
-        if not img_bytes and DASH["shot_time"]:
-            content += f" · 🖼️ ภาพหน้าจอเมื่อ `{DASH['shot_time']}`"
-        content = content[:DISCORD_MSG_LIMIT]
 
         async with _loop_lock(DASH, "lock"):
             msg, gone = await _get_dash_msg(channel)
-            # Dashboard เป็นข้อความถาวร: แก้ไขข้อความเดิม ห้ามลบหรือกำหนด delete_after
+
             if msg:
                 try:
                     kwargs = dict(content=content, embed=embed, view=view)
@@ -2875,59 +2864,6 @@ class MapModal(discord.ui.Modal, title='ตั้งค่าเปลี่ย�
         spawn(do_rejoin(interaction.channel, f"✅ เปลี่ยนเป็นแมพ `{pid}` เสร็จสิ้น",
                         f"เปลี่ยนแมพโดย {interaction.user.name}", force=True))
 
-class AddScriptModal(discord.ui.Modal, title='📝 เพิ่มสคริปต์ฟาร์ม'):
-    filename_input = discord.ui.TextInput(label='ชื่อไฟล์ (.lua, .txt, .json)', placeholder='เช่น farm.lua หรือ config.txt', required=True, max_length=60)
-    script_input = discord.ui.TextInput(label='โค้ดสคริปต์ / เนื้อหาไฟล์', style=discord.TextStyle.paragraph, placeholder='loadstring(...) หรือข้อความ', required=True, max_length=4000)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if not is_authorized(interaction.user.id):
-            return await interaction.response.send_message("⛔ ไม่มีสิทธิ์", ephemeral=True, delete_after=MSG_TTL)
-        path = normalize_path(cfg_get(CFG, "autoexec_path"))
-        filename = clean_filename(self.filename_input.value)
-        if not filename:
-            return await interaction.response.send_message("❌ ชื่อไฟล์ไม่ถูกต้อง (รองรับ .lua, .txt, .json, .cfg, .ini)", ephemeral=True, delete_after=MSG_TTL)
-        if not valid_path(path):
-            return await interaction.response.send_message("❌ โฟลเดอร์ไม่ถูกต้อง", ephemeral=True, delete_after=MSG_TTL)
-
-        await interaction.response.defer(ephemeral=True)
-        audit(interaction, f"add_script file={filename}")
-        file_path = f"{path}/{filename}"
-        encoded = base64.b64encode(self.script_input.value.encode('utf-8')).decode('ascii')
-        qd, qf = shlex.quote(path), shlex.quote(file_path)
-        cmd = (f"mkdir -p {qd} && echo {encoded} | base64 -d > {qf} "
-               f"&& [ -s {qf} ] && echo OK || echo FAIL")
-        res = await aroot(cmd)
-        if res.strip() != "OK":
-            log(f"เพิ่มสคริปต์ไม่สำเร็จ: {filename}", RED)
-            add_history("Script Failed", f"{filename}: เขียนไฟล์ไม่สำเร็จ โดย {interaction.user.name}")
-            return await interaction.followup.send(f"❌ เขียน `{filename}` ไม่สำเร็จ (ตรวจสิทธิ์ root / path)", ephemeral=True, delete_after=MSG_TTL)
-        add_history("Script Added", f"{filename} → {path}")
-        await interaction.followup.send(f"✅ สร้าง `{filename}` สำเร็จ!", ephemeral=True, delete_after=MSG_TTL)
-        log(f"เพิ่มสคริปต์: {filename}", GREEN)
-
-class DeleteScriptModal(discord.ui.Modal, title='🗑️ ลบสคริปต์ฟาร์ม'):
-    filename_input = discord.ui.TextInput(label='ชื่อไฟล์ (รวมนามสกุล)', placeholder='เช่น farm.lua หรือ config.txt', required=True, max_length=60)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if not is_authorized(interaction.user.id):
-            return await interaction.response.send_message("⛔ ไม่มีสิทธิ์", ephemeral=True, delete_after=MSG_TTL)
-        path = normalize_path(cfg_get(CFG, "autoexec_path"))
-        filename = clean_filename(self.filename_input.value)
-        if not filename or not valid_path(path):
-            return await interaction.response.send_message("❌ ไม่ถูกต้อง", ephemeral=True, delete_after=MSG_TTL)
-
-        await interaction.response.defer(ephemeral=True)
-        audit(interaction, f"del_script file={filename}")
-        q = shlex.quote(f"{path}/{filename}")
-        res = await aroot(f"if [ -f {q} ]; then rm -f {q} && echo OK; else echo FAIL; fi")
-        if res.strip() == 'OK':
-            add_history("Script Deleted", f"{filename} → {path}")
-            await interaction.followup.send(f"🗑️ ลบ `{filename}` แล้ว!", ephemeral=True, delete_after=MSG_TTL)
-            log(f"ลบสคริปต์: {filename}", YELLOW)
-        else:
-            add_history("Script Delete Failed", f"{filename}: ไม่พบไฟล์ โดย {interaction.user.name}")
-            await interaction.followup.send(f"❌ ไม่พบ `{filename}`", ephemeral=True, delete_after=MSG_TTL)
-
 class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการตั้งค่า (Settings)'):
     def __init__(self):
         super().__init__()
@@ -3071,7 +3007,7 @@ def build_history_pages(budget=1700):
 
 class HistoryView(discord.ui.View):
     def __init__(self, pages, summary, total):
-        super().__init__(timeout=180)
+        super().__init__(timeout=MSG_TTL)
         self.pages = pages
         self.summary = summary
         self.total = total
@@ -3204,17 +3140,6 @@ class BootStopView(discord.ui.View):
 class ControlView(discord.ui.View):
     def __init__(self, sync_buttons: bool = True):
         super().__init__(timeout=None)
-        # จัดลำดับปุ่มตามภาพอ้างอิง และคง custom_id เดิมสำหรับ Persistent View
-        ordered_items = (
-            self.btn_stats, self.btn_rejoin, self.btn_pause, self.btn_resume, self.btn_stop,
-            self.btn_map, self.btn_settings, self.btn_ram, self.btn_termux_junk,
-            self.btn_clear_logs, self.btn_phone_check, self.btn_history, self.btn_clear_history,
-            self.btn_reboot, self.btn_stop_boot,
-        )
-        for item in tuple(self.children):
-            self.remove_item(item)
-        for item in ordered_items:
-            self.add_item(item)
         if sync_buttons:
             is_paused = bool(STATE.get("paused", False))
             self.btn_pause.disabled = is_paused
@@ -3312,6 +3237,14 @@ class ControlView(discord.ui.View):
             "⚠️ ต้องการปิดเกมจริงหรือไม่? (ถ้าไม่ได้กดพัก บอทอาจ Rejoin ให้เอง)",
             view=ConfirmActionView(_do), ephemeral=True, delete_after=MSG_TTL)
 
+    @discord.ui.button(label="เปลี่ยนแมพ", emoji="🗺️", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_map")
+    async def btn_map(self, interaction, button):
+        await interaction.response.send_modal(MapModal())
+
+    @discord.ui.button(label="ตั้งค่า", emoji="⚙️", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_settings")
+    async def btn_settings(self, interaction, button):
+        await interaction.response.send_modal(SettingsModal())
+
     @discord.ui.button(label="ล้าง RAM", emoji="🧹", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_ram")
     async def btn_ram(self, interaction, button):
         log("เคลียร์ RAM", YELLOW)
@@ -3360,92 +3293,6 @@ class ControlView(discord.ui.View):
             logger.error("Discord phone check error:\n%s", traceback.format_exc())
             await interaction.followup.send(f"❌ ตรวจสอบล้มเหลว: `{type(e).__name__}`", ephemeral=True, delete_after=MSG_TTL)
 
-    @discord.ui.button(label="เปลี่ยนแมพ", emoji="🗺️", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_map")
-    async def btn_map(self, interaction, button):
-        await interaction.response.send_modal(MapModal())
-
-    async def btn_check_exec(self, interaction, button):
-        path = normalize_path(cfg_get(CFG, "autoexec_path"))
-        who = interaction.user.name
-        await interaction.response.defer()
-
-        if not path:
-            add_history("Check AutoExec", f"โดย {who}: ยังไม่ได้ตั้งค่า AutoExec Path")
-            return await _followup_temp(interaction, "❌ ยังไม่ได้ตั้งค่า AutoExec Path")
-        if not valid_path(path):
-            add_history("Check AutoExec", f"โดย {who}: Path ไม่ถูกต้อง ({path})")
-            return await _followup_temp(interaction, 
-                f"❌ Path ไม่ถูกต้อง: `{path}`\n"
-                f"💡 ต้องขึ้นต้นด้วย `/sdcard`, `/storage`, `/mnt/sdcard`, `/data/media` หรือ `/data/local/tmp`"
-            )
-
-        q = shlex.quote(path)
-        script = (
-            f'echo "TARGET:{path}"; '
-            f'if [ -d {q} ]; then echo "STATUS:FOUND"; '
-            f'  echo "---LS---"; ls -la {q} 2>&1 | head -60; echo "---ENDLS---"; '
-            f'elif [ -e {q} ]; then echo "STATUS:NOT_DIR"; '
-            f'else echo "STATUS:NOT_FOUND"; '
-            f'  P=$(dirname {q}); '
-            f'  if [ -d "$P" ]; then echo "PARENT:FOUND:$P"; '
-            f'    echo "---PARENTLS---"; ls -1 "$P" 2>&1 | head -15; echo "---ENDPARENT---"; '
-            f'  else echo "PARENT:NOT_FOUND:$P"; '
-            f'  fi; '
-            f'fi'
-        )
-        res = await aroot(script)
-
-        if "STATUS:FOUND" in res:
-            files = ""
-            if "---LS---" in res and "---ENDLS---" in res:
-                files = res.split("---LS---")[1].split("---ENDLS---")[0].strip()
-            lines = [ln for ln in files.splitlines() if not re.search(r"\s\.{1,2}\s*$", ln)]
-            body = "\n".join(lines) if lines else "(ว่างเปล่า)"
-            msg = f"📂 **พบโฟลเดอร์** `{path}`\n```\n{body[:1600]}\n```"
-            if len(lines) <= 1:
-                msg += "\n\n💡 กด **📝 เพิ่มสคริปต์** เพื่อสร้างไฟล์ (โฟลเดอร์ถูกสร้างให้อัตโนมัติ)"
-            names = [ln.split()[-1] for ln in lines if ln.split() and not ln.startswith("total")]
-            listing = (": " + ", ".join(names[:8]) + (" ..." if len(names) > 8 else "")) if names else ""
-            add_history("Check AutoExec", f"โดย {who}: พบโฟลเดอร์ {path} ({len(names)} รายการ{listing})")
-            return await _followup_temp(interaction, msg)
-
-        if "STATUS:NOT_DIR" in res:
-            add_history("Check AutoExec", f"โดย {who}: {path} มีอยู่แต่ไม่ใช่โฟลเดอร์")
-            return await _followup_temp(interaction, 
-                f"⚠️ `{path}` มีอยู่แต่ **ไม่ใช่โฟลเดอร์**\n"
-                f"💡 ลองแก้ path ใน **⚙️ ตั้งค่า**"
-            )
-
-        extra = ""
-        if "PARENT:FOUND:" in res:
-            p = res.split("PARENT:FOUND:")[1].split("\n")[0].strip()
-            pc = ""
-            if "---PARENTLS---" in res and "---ENDPARENT---" in res:
-                pc = res.split("---PARENTLS---")[1].split("---ENDPARENT---")[0].strip()
-            extra = f"\n\n📁 **โฟลเดอร์แม่:** `{p}`\n```\n{pc[:800]}\n```"
-        elif "PARENT:NOT_FOUND:" in res:
-            p = res.split("PARENT:NOT_FOUND:")[1].split("\n")[0].strip()
-            extra = f"\n\n❌ โฟลเดอร์แม่ก็ไม่มี: `{p}`"
-
-        parent_note = "โฟลเดอร์แม่มีอยู่" if "PARENT:FOUND:" in res else "โฟลเดอร์แม่ก็ไม่มี"
-        add_history("Check AutoExec", f"โดย {who}: ไม่พบโฟลเดอร์ {path} ({parent_note})")
-        await _followup_temp(interaction, 
-            f"❌ **ไม่พบโฟลเดอร์** `{path}`{extra}\n\n"
-            f"💡 **วิธีสร้าง:**\n"
-            f"• กดปุ่ม **📝 เพิ่มสคริปต์** (จะสร้างโฟลเดอร์ให้อัตโนมัติ)\n"
-            f"• หรือใช้ **⚙️ ตั้งค่า** แก้ path เป็นโฟลเดอร์ที่มีอยู่"
-        )
-
-    async def btn_add_script(self, interaction, button):
-        await interaction.response.send_modal(AddScriptModal())
-
-    async def btn_del_script(self, interaction, button):
-        await interaction.response.send_modal(DeleteScriptModal())
-
-    @discord.ui.button(label="ตั้งค่า", emoji="⚙️", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_settings")
-    async def btn_settings(self, interaction, button):
-        await interaction.response.send_modal(SettingsModal())
-
     @discord.ui.button(label="ประวัติ", emoji="📜", style=discord.ButtonStyle.secondary, row=2, custom_id="btn_history")
     async def btn_history(self, interaction, button):
         try:
@@ -3492,7 +3339,7 @@ class ControlView(discord.ui.View):
 
     @discord.ui.button(label="หยุด Boot", emoji="🛑", style=discord.ButtonStyle.danger, row=3, custom_id="btn_stop_boot")
     async def btn_stop_boot(self, interaction, button):
-        boot = await asyncio.to_thread(get_termux_boot_status)
+        boot = await asyncio.to_thread(get_termux_boot_status, True)
         app_state = "พบแอป" if boot["app"] else "ไม่พบแอป"
         script_state = "ติดตั้งแล้ว" if boot["script"] else "ยังไม่ติดตั้ง"
         enabled_state = "🟢 เปิดใช้งานได้" if boot["enabled"] else "🟠 ยังไม่พร้อม"
@@ -3641,7 +3488,7 @@ class Monitor:
             "key_hits": 0, "key_active": False, "key_since": 0.0, "last_key_alert": 0.0,
             "key_msgs": [], "hang_count": 0, "cpu_last": None,
             "phone_freeze_hits": 0, "phone_test_at": 0.0, "phone_alert_at": 0.0, "cap_fail": 0,
-            "phone_pass_streak": 0,
+            "phone_pass_streak": 0, "latency_ms": 0,
             "mode_discord": self.use_discord, "session_start": now,
         })
         reset_dash_state()
@@ -3866,6 +3713,7 @@ class Monitor:
                 await check_discord_health(self.bot, self.get_channel())
             await asyncio.wait_for(self.monitor_cycle(), timeout=MONITOR_CYCLE_TIMEOUT)
             STATE["loop_restarts"] = 0
+            mark_healthy()
         except Exception as e:
             STATE["loop_restarts"] += 1
             n = STATE["loop_restarts"]
@@ -3908,11 +3756,17 @@ class Monitor:
         if not self.bot:
             return
         try:
-            latency = getattr(self.bot, "latency", None)
-            STATE["discord_latency_ms"] = int(round(latency * 1000)) if isinstance(latency, (int, float)) and math.isfinite(latency) else None
+            try:
+                lat = self.bot.latency
+                if lat is not None and not (isinstance(lat, float) and math.isnan(lat)):
+                    STATE["latency_ms"] = max(0, int(round(lat * 1000)))
+            except Exception:
+                pass
+            boot = await asyncio.to_thread(get_termux_boot_status)
+            boot_label = "ON" if boot.get("enabled") else "NOT SET"
             activity = discord.Activity(
                 type=discord.ActivityType.watching,
-                name=f"v{BOT_VERSION}  •  Roblox Monitor",
+                name=f"v{BOT_VERSION}  •  Termux:Boot {boot_label}",
             )
             await self.bot.change_presence(status=discord.Status.online, activity=activity)
         except Exception as e:
@@ -3978,7 +3832,6 @@ class Monitor:
 
             channel = monitor.get_channel()
             if channel:
-                # ลบประกาศอัปเดตค้างจากเวอร์ชันเก่า เฉพาะข้อความของบอทตัวนี้
                 await cleanup_legacy_update_notices(channel, bot.user.id)
                 start_msg = "🟢 เริ่มเดินระบบเฝ้าจอ Auto Rejoin แล้ว!"
                 note = STATE.pop("update_note", "")
@@ -4100,6 +3953,7 @@ export PATH="$PATH:/system/bin:/system/xbin:/sbin"
 termux-wake-lock
 cd {q(os.path.dirname(script))} || exit 1
 LOG={q(BOOT_LOG)}
+OK={q(UPDATE_OK_MARK)}
 PY={py}
 BOT={q(script)}
 stamp() {{ echo "[$(date '+%F %T')] $1" >> "$LOG"; }}
@@ -4114,6 +3968,10 @@ while true; do
   rc=$?
   RAN=$(( $(date +%s) - T0 ))
   stamp "exit rc=$rc after ${{RAN}}s"
+  if [ "$rc" -ne 0 ] && [ "$UP" -eq 0 ] && [ ! -f "$OK" ] && [ "$RAN" -lt 120 ]; then
+    stamp "rollback"
+    "$PY" "$BOT" --rollback >> "$LOG" 2>&1
+  fi
   [ "$rc" -eq 0 ] && break
   sleep 30
 done
@@ -4126,11 +3984,14 @@ def boot_script_current():
     except OSError:
         return False
 
+UPDATE_OK_MARK = os.path.join(os.path.expanduser("~"), ".rb_ok")
+UPDATE_BLOCK_FILE = os.path.join(os.path.expanduser("~"), ".rb_update_blocked")
 EXIT_UPDATED = 0
 EXIT_ERROR = 1
 EXIT_NO_CHANGE = 3
 UPDATE_MAX_BYTES = 4 * 1024 * 1024
 UPDATE_MIN_BYTES = 20000
+_HEALTHY_MARKED = [False]
 
 def _sha256(data):
     return hashlib.sha256(data).hexdigest()
@@ -4159,6 +4020,16 @@ def _atomic_write_bytes(path, data):
         except OSError:
             pass
         raise
+
+def mark_healthy():
+    if _HEALTHY_MARKED[0]:
+        return
+    _HEALTHY_MARKED[0] = True
+    try:
+        with open(UPDATE_OK_MARK, "w") as f:
+            f.write(str(int(time.time())))
+    except OSError:
+        pass
 
 def _download_update(url, wait_seconds):
     req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "rbbot-updater"})
@@ -4194,40 +4065,20 @@ def _validate_update(data):
             or "cleanup_legacy_update_notices" not in text
             or "_schedule_standalone_discord_delete" not in text
             or "discord_dashboard_refresh" not in text
-            or "refresh_discord_presence" not in text
-            or "_read_device_temperature" not in text
-            or "DEVICE HEALTH" not in text
-            or "DEVICE & BOT" not in text):
+            or "refresh_discord_presence" not in text):
         return "ไม่ใช่ไฟล์บอทที่ถูกต้อง"
-    if "--self-update" not in text:
-        return "ไฟล์ใหม่ไม่มีระบบอัปเดตอัตโนมัติ"
+    if "--self-update" not in text or "--rollback" not in text:
+        return "ไฟล์ใหม่ไม่มีระบบอัปเดต/ย้อนกลับ (กันอัปเดตทับจนเสียระบบอัปเดต)"
     try:
         compile(text, "bot.py", "exec")
     except SyntaxError as e:
         return f"ไวยากรณ์ผิด (บรรทัด {e.lineno})"
     return None
 
-def _sync_boot_script_without_rollback():
-    """ปรับสคริปต์ Termux:Boot รุ่นเก่าให้ไม่มีขั้นตอนสำรอง/ย้อนเวอร์ชัน"""
-    try:
-        if boot_script_installed() and not boot_script_current():
-            _atomic_write_bytes(BOOT_SCRIPT, _boot_script_text().encode("utf-8"))
-            os.chmod(BOOT_SCRIPT, 0o700)
-    except Exception as e:
-        logger.warning("ปรับสคริปต์ Termux:Boot ไม่สำเร็จ: %s", e)
-
 def self_update(cfg, wait_seconds=90):
     if not cfg_get(cfg, "auto_update"):
         return EXIT_NO_CHANGE, "ปิดอัปเดตอัตโนมัติอยู่"
     path = _bot_script_path()
-    # เคลียร์ไฟล์ .prev ที่เคยสร้างโดยบอทรุ่นเก่า แม้ครั้งนี้ไม่มีอัปเดตใหม่
-    try:
-        os.remove(path + ".prev")
-    except FileNotFoundError:
-        pass
-    except OSError as cleanup_error:
-        logger.warning("ลบไฟล์สำรองเก่าไม่สำเร็จ: %s", cleanup_error)
-    _sync_boot_script_without_rollback()
     current = _read_bytes(path)
     data, err = _download_update(UPDATE_URL, wait_seconds)
     if data is None:
@@ -4239,35 +4090,36 @@ def self_update(cfg, wait_seconds=90):
     old_id = _sha256(current) if current is not None else ""
     if new_id == old_id:
         return EXIT_NO_CHANGE, f"เป็นเวอร์ชันล่าสุดแล้ว ({new_id[:8]})"
+    blocked = (_read_bytes(UPDATE_BLOCK_FILE) or b"").decode("utf-8", errors="ignore").strip()
+    if blocked == new_id:
+        return EXIT_NO_CHANGE, f"เวอร์ชัน {new_id[:8]} เคยทำให้บอทล้มและถูกย้อนกลับ — ข้าม"
     try:
-        # เขียนทับไฟล์เดิมโดยตรง ไม่สร้างไฟล์สำรองเวอร์ชันเก่า (.prev)
+        if current is not None:
+            _atomic_write_bytes(path + ".prev", current)
         _atomic_write_bytes(path, data)
-        # ลบไฟล์สำรองจากระบบรุ่นเก่า หากยังหลงเหลืออยู่
-        try:
-            os.remove(path + ".prev")
-        except FileNotFoundError:
-            pass
-        except OSError as cleanup_error:
-            logger.warning("ลบไฟล์สำรองเก่าไม่สำเร็จ: %s", cleanup_error)
-        # ซิงก์สคริปต์บูตอีกครั้งหลังแทนที่ไฟล์บอทแล้ว
-        _sync_boot_script_without_rollback()
     except OSError as e:
         return EXIT_ERROR, f"เขียนไฟล์อัปเดตไม่สำเร็จ: {e}"
-    return EXIT_UPDATED, f"อัปเดตไฟล์ {path} แล้ว ({old_id[:8] or '-'} → {new_id[:8]}) โดยไม่สำรองไฟล์เวอร์ชันเก่า"
-
-def rollback_update():
-    # รองรับคำสั่งจากสคริปต์บูตรุ่นเก่าที่อาจยังเรียก --rollback
-    # รุ่นนี้ไม่เก็บไฟล์สำรองและไม่สามารถย้อนกลับเวอร์ชันได้
-    path = _bot_script_path()
     try:
-        os.remove(path + ".prev")
+        os.remove(UPDATE_OK_MARK)
     except OSError:
         pass
-    return False, "ปิดระบบสำรอง/ย้อนกลับเวอร์ชันเก่าแล้ว ไม่มีไฟล์ .prev ให้กู้คืน"
+    return EXIT_UPDATED, f"อัปเดตไฟล์ {path} แล้ว ({old_id[:8] or '-'} → {new_id[:8]}) เวอร์ชันเก่าสำรองไว้ที่ {path}.prev"
+
+def rollback_update():
+    path = _bot_script_path()
+    old = _read_bytes(path + ".prev")
+    if old is None:
+        return False, "ไม่มีไฟล์สำรองเวอร์ชันก่อนหน้า"
+    bad = _read_bytes(path)
+    try:
+        if bad is not None:
+            _atomic_write_bytes(UPDATE_BLOCK_FILE, _sha256(bad).encode("ascii"))
+        _atomic_write_bytes(path, old)
+    except OSError as e:
+        return False, f"ย้อนกลับไม่สำเร็จ: {e}"
+    return True, f"ย้อนกลับเป็นเวอร์ชันก่อนหน้า ({_sha256(old)[:8]}) และบล็อกเวอร์ชันที่ล้ม ({_sha256(bad)[:8] if bad else '-'})"
 
 def _notify_update(cfg, text):
-    # ไม่ส่งข้อความแจ้งอัปเดตแยกในห้อง Discord เพื่อไม่ให้มีข้อความค้างจาก
-    # updater ที่ทำงานแบบ standalone; รายละเอียดจะถูกแสดงใน Dashboard ถาวรตอนบอทเริ่ม
     try:
         logger.info("[UPDATE] จะนำข้อความอัปเดตไปแสดงใน Dashboard: %s", " ".join(str(text).split()))
     except Exception:
@@ -4362,9 +4214,14 @@ def boot_script_installed():
     except OSError:
         return False
 
-def get_termux_boot_status():
-    """คืนสถานะ Termux:Boot จากแอป, boot script และโหมดรันของโปรเซสปัจจุบัน"""
-    app_installed = bool(termux_boot_app_installed())
+_BOOT_APP_CACHE = {"at": 0.0, "app": False}
+
+def get_termux_boot_status(fresh=False):
+    now = time.time()
+    if fresh or now - _BOOT_APP_CACHE["at"] >= BOOT_STATUS_TTL:
+        _BOOT_APP_CACHE["app"] = bool(termux_boot_app_installed())
+        _BOOT_APP_CACHE["at"] = now
+    app_installed = _BOOT_APP_CACHE["app"]
     script_installed = bool(boot_script_installed())
     service_mode = bool(HEADLESS[0] or "--service" in sys.argv)
     return {
