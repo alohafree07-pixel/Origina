@@ -161,6 +161,7 @@ BOT_VERSION = "2.0.1"
 MSG_TTL = 60
 NOTE_KEEP_SECONDS = 600
 STICKY_NOTE_MARKS = ("⚠️", "🚨", "🔒", "❌")
+KEEP_NOTE_MARKS = ("🔄",)
 BOOT_STATUS_TTL = 300
 
 DC_BACKOFF_BASE = 5
@@ -198,7 +199,6 @@ DEFAULT_CONFIG = {
     "auto_rejoin_hours": 0.0,
     "join_wait_seconds": 35,
     "log_tail_lines": 1000,
-    "autoexec_path": "/sdcard/Delta/autoexec",
     "startup_grace_seconds": 90,
     "log_stale_seconds": 180,
     "rejoin_cooldown_seconds": 45,
@@ -339,15 +339,6 @@ setup_log_handler()
 
 RE_PLACE = re.compile(r"\d{1,20}")
 RE_VIP = re.compile(r"[A-Za-z0-9_\-]{1,100}")
-RE_FILE = re.compile(r"[\w\-. ]{1,60}\.(?:lua|txt|json|cfg|ini)", re.IGNORECASE)
-RE_PATH = re.compile(
-    r"^/(?:sdcard"
-    r"|storage"
-    r"|mnt/(?:sdcard|user|runtime|media_rw)"
-    r"|data/(?:media|local/tmp)"
-    r")(?:/|$)"
-)
-
 def extract_place_id(v):
     v = str(v).strip()
     m = re.search(r"(?:games/|placeId=)(\d{1,20})", v, re.I)
@@ -378,35 +369,6 @@ def valid_vip(v):
     if v.startswith("share:"):
         return bool(RE_VIP.fullmatch(v[6:]))
     return bool(RE_VIP.fullmatch(v))
-
-def normalize_path(v):
-    v = str(v).strip()
-    while len(v) > 1 and v.endswith("/"):
-        v = v[:-1]
-    return v
-
-def valid_path(v):
-    v = str(v).strip()
-    if not v or ".." in v or "\x00" in v:
-        return False
-    if not RE_PATH.match(v):
-        return False
-    m = re.search(r"/android/(?:data|obb|media)(?:/([^/]+))?", v, re.I)
-    if m and (m.group(1) or "").lower() != PACKAGE_NAME.lower():
-        return False
-    if any(c in v for c in "\n\r\t;&|`$()<>\\"):
-        return False
-    return True
-
-def clean_filename(name):
-    name = os.path.basename(str(name).strip())
-    if not name:
-        return None
-    if not re.search(r"\.(lua|txt|json|cfg|ini)$", name, re.IGNORECASE):
-        name += ".lua"
-    if name.startswith(".") or not RE_FILE.fullmatch(name):
-        return None
-    return name
 
 def is_authorized(user_id):
     try:
@@ -2165,8 +2127,6 @@ async def _safe_send(channel, critical=False, persistent=False, **kwargs):
             await asyncio.sleep(delay)
     return None
 
-DISCORD_LINK = {"loop": None, "get_channel": None}
-
 def split_discord_text(text, limit=1800, max_chunks=DC_MAX_CHUNKS):
     chunks, cur = [], ""
 
@@ -2225,34 +2185,6 @@ async def discord_send_text(channel, text, mention=False, temp=False, critical=F
                 logger.warning("ตั้งเวลาลบข้อความ Discord ไม่สำเร็จ: %r", e)
         sent += 1
     return sent
-
-def send_to_discord(text, mention=False, temp=False, critical=False, wait=True, timeout=45):
-    loop = DISCORD_LINK.get("loop")
-    getter = DISCORD_LINK.get("get_channel")
-    if loop is None or getter is None or loop.is_closed():
-        return False
-    try:
-        channel = getter()
-    except Exception:
-        channel = None
-    if channel is None:
-        return False
-    if wait:
-        try:
-            if asyncio.get_running_loop() is loop:
-                logger.warning("send_to_discord(wait=True) ถูกเรียกจาก event loop ของบอท — ยกเลิกเพื่อกันค้าง")
-                return False
-        except RuntimeError:
-            pass
-    fut = asyncio.run_coroutine_threadsafe(
-        discord_send_text(channel, text, mention=mention, temp=temp, critical=critical), loop)
-    if not wait:
-        return True
-    try:
-        return fut.result(timeout=timeout) > 0
-    except Exception as e:
-        logger.warning(f"send_to_discord ล้มเหลว: {e!r}")
-        return False
 
 def _schedule_standalone_discord_delete(bot_token, channel_id, message_id, delay=MSG_TTL):
     def _delete():
@@ -2438,11 +2370,15 @@ async def cleanup_legacy_update_notices(channel, bot_user_id):
     except Exception as e:
         logger.warning("เก็บกวาดข้อความแจ้งอัปเดตเก่าไม่สำเร็จ: %r", e)
 
+def clear_dash_note():
+    DASH["note"] = ""
+    DASH["note_at"] = 0.0
+
 def _resolve_dash_note(message):
     now = time.time()
     if message:
         text = str(message)
-        if any(mark in text for mark in STICKY_NOTE_MARKS):
+        if any(mark in text for mark in STICKY_NOTE_MARKS + KEEP_NOTE_MARKS):
             DASH["note"], DASH["note_at"] = text, now
         else:
             DASH["note"], DASH["note_at"] = "", 0.0
@@ -2871,8 +2807,7 @@ class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการต�
         self.inp_sm = discord.ui.TextInput(label='รอบแคปหน้าจอ (นาที)', default=str(cfg_get(CFG, 'screenshot_minutes')), required=True)
         self.inp_rh = discord.ui.TextInput(label='รอบ Clear RAM (ชั่วโมง)', default=str(cfg_get(CFG, 'clear_ram_hours')), required=True)
         self.inp_auto_rejoin = discord.ui.TextInput(label='บังคับรีจอยอัตโนมัติ (ชั่วโมง, 0=ปิด)', default=str(cfg_get(CFG, 'auto_rejoin_hours')), required=True)
-        self.inp_exec = discord.ui.TextInput(label='โฟลเดอร์ AutoExec', default=str(cfg_get(CFG, 'autoexec_path')), required=True)
-        for item in (self.inp_pid, self.inp_sm, self.inp_rh, self.inp_auto_rejoin, self.inp_exec):
+        for item in (self.inp_pid, self.inp_sm, self.inp_rh, self.inp_auto_rejoin):
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -2910,12 +2845,6 @@ class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการต�
         except ValueError:
             errors.append("บังคับรีจอย ≥ 0")
 
-        exec_path = normalize_path(self.inp_exec.value)
-        if valid_path(exec_path):
-            updates["autoexec_path"] = exec_path
-        else:
-            errors.append("โฟลเดอร์ไม่ถูกต้อง")
-
         if errors:
             return await interaction.response.send_message("❌ " + ", ".join(errors), ephemeral=True, delete_after=MSG_TTL)
 
@@ -2930,14 +2859,11 @@ class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการต�
         save_config(CFG)
         add_history("Settings", f"โดย {interaction.user.name}: " + ", ".join(f"{k}={v}" for k, v in updates.items()))
         await interaction.response.send_message(
-            f"✅ **อัปเดตการตั้งค่าสำเร็จ**\n🎮 Place ID: `{CFG['place_id']}`\n⏰ บังคับรีจอย: `{CFG['auto_rejoin_hours']} ชม.`\n📂 AutoExec: `{CFG['autoexec_path']}`", ephemeral=True, delete_after=MSG_TTL)
+            f"✅ **อัปเดตการตั้งค่าสำเร็จ**\n🎮 Place ID: `{CFG['place_id']}`\n⏰ บังคับรีจอย: `{CFG['auto_rejoin_hours']} ชม.`", ephemeral=True, delete_after=MSG_TTL)
         log("อัปเดตการตั้งค่าผ่าน Discord", GREEN)
 
 def _rejoin_in_progress():
     return bool(STATE["lock"] and STATE["lock"].locked())
-
-async def _followup_temp(interaction, content):
-    return await interaction.followup.send(content, delete_after=MSG_TTL)
 
 class RebootConfirmView(discord.ui.View):
     def __init__(self):
@@ -3218,13 +3144,11 @@ class ControlView(discord.ui.View):
         STATE["last_ram_clear"] = now
         STATE["last_auto_rejoin"] = now
         touch_heartbeat()
+        clear_dash_note()
         add_history("Resume", f"โดย {interaction.user.name}")
         log("เดินระบบต่อ", GREEN, force_redraw=True)
         await interaction.response.send_message("▶️ Resume แล้ว!", delete_after=MSG_TTL)
-        try:
-            await interaction.message.edit(view=ControlView())
-        except Exception:
-            pass
+        spawn(send_bot_report(interaction.channel))
 
     @discord.ui.button(label="ปิดเกม", emoji="⏹️", style=discord.ButtonStyle.danger, row=0, custom_id="btn_stop")
     async def btn_stop(self, interaction, button):
@@ -3339,11 +3263,12 @@ class ControlView(discord.ui.View):
 
     @discord.ui.button(label="หยุด Boot", emoji="🛑", style=discord.ButtonStyle.danger, row=3, custom_id="btn_stop_boot")
     async def btn_stop_boot(self, interaction, button):
+        await interaction.response.defer(ephemeral=True)
         boot = await asyncio.to_thread(get_termux_boot_status, True)
         app_state = "พบแอป" if boot["app"] else "ไม่พบแอป"
         script_state = "ติดตั้งแล้ว" if boot["script"] else "ยังไม่ติดตั้ง"
         enabled_state = "🟢 เปิดใช้งานได้" if boot["enabled"] else "🟠 ยังไม่พร้อม"
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"🚀 **สถานะ Termux:Boot**\n{enabled_state}\nแอป: **{app_state}** · สคริปต์: **{script_state}**\n"
             f"โหมดรันปัจจุบัน: **{'Service' if boot['service'] else 'Manual'}**\nเลือกวิธีหยุด:",
             view=BootStopView(), ephemeral=True, delete_after=MSG_TTL)
@@ -3498,9 +3423,6 @@ class Monitor:
     def get_channel(self):
         return self.bot.get_channel(self.channel_id) if self.bot else None
 
-    async def say(self, text, **kwargs):
-        return await discord_send_text(self.get_channel(), text, **kwargs)
-
     async def hb_sleep(self, seconds):
         end = time.time() + seconds
         while time.time() < end:
@@ -3518,6 +3440,7 @@ class Monitor:
             return True
         if STATE.get("auto_paused") and time.time() - STATE.get("auto_paused_at", 0) >= FATAL_RETRY_SECONDS:
             STATE.update({"paused": False, "auto_paused": False, "fail_count": 0})
+            clear_dash_note()
             add_history("Auto Resume", "ลองใหม่หลังหยุดอัตโนมัติ (เผื่ออัปเดตแล้ว)")
             log("▶️ ลองเดินระบบต่ออัตโนมัติ", YELLOW, force_redraw=True)
             return True
@@ -3556,6 +3479,8 @@ class Monitor:
 
     async def _check_probe(self, probe, channel):
         if probe_ok(probe):
+            if STATE["probe_fail"] >= PROBE_FAIL_ALERT:
+                clear_dash_note()
             STATE["probe_fail"] = 0
             return True
         STATE["probe_fail"] += 1
@@ -3827,9 +3752,6 @@ class Monitor:
             _loop_lock(STATE, "lock")
             bot.add_view(ControlView(sync_buttons=False))
 
-            DISCORD_LINK["loop"] = asyncio.get_running_loop()
-            DISCORD_LINK["get_channel"] = monitor.get_channel
-
             channel = monitor.get_channel()
             if channel:
                 await cleanup_legacy_update_notices(channel, bot.user.id)
@@ -3855,9 +3777,6 @@ class Monitor:
             return False
         except KeyboardInterrupt:
             pass
-        finally:
-            DISCORD_LINK["loop"] = None
-            DISCORD_LINK["get_channel"] = None
         return True
 
     def _run_standalone(self):
