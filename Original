@@ -2708,11 +2708,6 @@ async def do_rejoin(channel, done_message, reason="ไม่ระบุสา�
 
     ok = False
     async with rejoin_lock:
-        cooldown = max(10, int(cfg_get(CFG, "rejoin_cooldown_seconds")))
-        since = time.time() - STATE.get("last_rejoin_attempt", 0.0)
-        if not force and since < cooldown:
-            log(f"ข้าม Rejoin (cooldown {cooldown - since:.0f}s)", YELLOW)
-            return False
         STATE["last_rejoin_attempt"] = time.time()
         STATE["rejoin_started"] = time.time()
 
@@ -3549,19 +3544,14 @@ class Monitor:
 
         STATE["fail_count"] += 1
         fails = STATE["fail_count"]
-        delay = min(30 * (fails - 1), 300)
         msg = f"⚠️ **ปัญหา:** {reason}\n🔄 Rejoin ครั้งที่ {fails}"
-        if delay:
-            msg += f" (รอ {delay}s)"
         if fails >= MAX_FAILS_ALERT:
             msg += "\n🚨 **Rejoin หลายครั้งติด!** ตรวจสอบเครื่อง/ไอดี"
         if channel:
             await send_bot_report(channel, msg, True)
-        if delay:
-            await self.hb_sleep(delay)
-            if STATE["paused"]:
-                return
-        await do_rejoin(channel, "✅ **Rejoin สำเร็จ**", f"ตรวจพบปัญหา: {reason}")
+        if STATE["paused"]:
+            return
+        await do_rejoin(channel, "✅ **Rejoin สำเร็จ**", f"ตรวจพบปัญหา: {reason}", force=True)
 
     async def _periodic_tasks(self, channel, now):
         cfg = self.cfg
