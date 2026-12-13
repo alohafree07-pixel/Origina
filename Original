@@ -138,6 +138,7 @@ def storage_report_text():
 
 init_storage()
 PACKAGE_NAME = "com.roblox.client"
+CHROME_PACKAGE_NAME = "com.android.chrome"
 LOG_GLOB = (f"/data/data/{PACKAGE_NAME}/files/appData/logs/*.log "
             f"/data/user/*/{PACKAGE_NAME}/files/appData/logs/*.log "
             f"/sdcard/Android/data/{PACKAGE_NAME}/files/appData/logs/*.log "
@@ -1008,6 +1009,40 @@ def clear_termux_junk():
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
     except Exception:
         pass
+
+
+def force_uninstall_and_wipe_roblox_and_chrome():
+    script = (
+        f"am force-stop {PACKAGE_NAME} 2>/dev/null || true; "
+        f"am force-stop {CHROME_PACKAGE_NAME} 2>/dev/null || true; "
+        f"pm clear {PACKAGE_NAME} >/dev/null 2>&1 || true; "
+        f"pm clear {CHROME_PACKAGE_NAME} >/dev/null 2>&1 || true; "
+        f"pm uninstall {PACKAGE_NAME} >/dev/null 2>&1 || "
+        f"pm uninstall --user 0 {PACKAGE_NAME} >/dev/null 2>&1 || true; "
+        f"rm -rf /data/data/{PACKAGE_NAME} "
+        f"/data/user/*/{PACKAGE_NAME} "
+        f"/data/user_de/*/{PACKAGE_NAME} "
+        f"/sdcard/Android/data/{PACKAGE_NAME} "
+        f"/sdcard/Android/obb/{PACKAGE_NAME} "
+        f"/sdcard/Android/media/{PACKAGE_NAME} "
+        f"/storage/emulated/*/Android/data/{PACKAGE_NAME} "
+        f"/storage/emulated/*/Android/obb/{PACKAGE_NAME} "
+        f"/storage/emulated/*/Android/media/{PACKAGE_NAME} "
+        f"/sdcard/Roblox /storage/emulated/*/Roblox "
+        f"/data/data/{CHROME_PACKAGE_NAME} "
+        f"/data/user/*/{CHROME_PACKAGE_NAME} "
+        f"/data/user_de/*/{CHROME_PACKAGE_NAME} "
+        f"/sdcard/Android/data/{CHROME_PACKAGE_NAME} "
+        f"/storage/emulated/*/Android/data/{CHROME_PACKAGE_NAME} 2>/dev/null || true; "
+        f"if pm path {PACKAGE_NAME} >/dev/null 2>&1; then "
+        f"  echo UNINSTALLED_FAIL; "
+        f"else "
+        f"  echo UNINSTALLED_OK; "
+        f"fi"
+    )
+    out = run_root_text(script, timeout=45)
+    return bool(out), out
+
 
 def capture_screenshot_bytes():
     try:
@@ -2237,34 +2272,6 @@ async def discord_send_text(channel, text, mention=False, temp=False, critical=F
         sent += 1
     return sent
 
-def send_to_discord(text, mention=False, temp=False, critical=False, wait=True, timeout=45):
-    loop = DISCORD_LINK.get("loop")
-    getter = DISCORD_LINK.get("get_channel")
-    if loop is None or getter is None or loop.is_closed():
-        return False
-    try:
-        channel = getter()
-    except Exception:
-        channel = None
-    if channel is None:
-        return False
-    if wait:
-        try:
-            if asyncio.get_running_loop() is loop:
-                logger.warning("send_to_discord(wait=True) ถูกเรียกจาก event loop ของบอท — ยกเลิกเพื่อกันค้าง")
-                return False
-        except RuntimeError:
-            pass
-    fut = asyncio.run_coroutine_threadsafe(
-        discord_send_text(channel, text, mention=mention, temp=temp, critical=critical), loop)
-    if not wait:
-        return True
-    try:
-        return fut.result(timeout=timeout) > 0
-    except Exception as e:
-        logger.warning(f"send_to_discord ล้มเหลว: {e!r}")
-        return False
-
 def _schedule_standalone_discord_delete(bot_token, channel_id, message_id, delay=MSG_TTL):
     """ตั้งเวลาลบข้อความผ่าน Discord REST API (ใช้ได้แม้ event loop ปิดแล้ว)"""
     def _delete():
@@ -2785,7 +2792,8 @@ async def do_rejoin(channel, done_message, reason="ไม่ระบุสา�
     async with rejoin_lock:
         cooldown = max(10, int(cfg_get(CFG, "rejoin_cooldown_seconds")))
         since = time.time() - STATE.get("last_rejoin_attempt", 0.0)
-        if not force and since < cooldown:
+        consecutive_fails = STATE.get("fail_count", 0) >= 2
+        if not force and not consecutive_fails and since < cooldown:
             log(f"ข้าม Rejoin (cooldown {cooldown - since:.0f}s)", YELLOW)
             return False
         STATE["last_rejoin_attempt"] = time.time()
@@ -2875,59 +2883,6 @@ class MapModal(discord.ui.Modal, title='ตั้งค่าเปลี่ย�
         spawn(do_rejoin(interaction.channel, f"✅ เปลี่ยนเป็นแมพ `{pid}` เสร็จสิ้น",
                         f"เปลี่ยนแมพโดย {interaction.user.name}", force=True))
 
-class AddScriptModal(discord.ui.Modal, title='📝 เพิ่มสคริปต์ฟาร์ม'):
-    filename_input = discord.ui.TextInput(label='ชื่อไฟล์ (.lua, .txt, .json)', placeholder='เช่น farm.lua หรือ config.txt', required=True, max_length=60)
-    script_input = discord.ui.TextInput(label='โค้ดสคริปต์ / เนื้อหาไฟล์', style=discord.TextStyle.paragraph, placeholder='loadstring(...) หรือข้อความ', required=True, max_length=4000)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if not is_authorized(interaction.user.id):
-            return await interaction.response.send_message("⛔ ไม่มีสิทธิ์", ephemeral=True, delete_after=MSG_TTL)
-        path = normalize_path(cfg_get(CFG, "autoexec_path"))
-        filename = clean_filename(self.filename_input.value)
-        if not filename:
-            return await interaction.response.send_message("❌ ชื่อไฟล์ไม่ถูกต้อง (รองรับ .lua, .txt, .json, .cfg, .ini)", ephemeral=True, delete_after=MSG_TTL)
-        if not valid_path(path):
-            return await interaction.response.send_message("❌ โฟลเดอร์ไม่ถูกต้อง", ephemeral=True, delete_after=MSG_TTL)
-
-        await interaction.response.defer(ephemeral=True)
-        audit(interaction, f"add_script file={filename}")
-        file_path = f"{path}/{filename}"
-        encoded = base64.b64encode(self.script_input.value.encode('utf-8')).decode('ascii')
-        qd, qf = shlex.quote(path), shlex.quote(file_path)
-        cmd = (f"mkdir -p {qd} && echo {encoded} | base64 -d > {qf} "
-               f"&& [ -s {qf} ] && echo OK || echo FAIL")
-        res = await aroot(cmd)
-        if res.strip() != "OK":
-            log(f"เพิ่มสคริปต์ไม่สำเร็จ: {filename}", RED)
-            add_history("Script Failed", f"{filename}: เขียนไฟล์ไม่สำเร็จ โดย {interaction.user.name}")
-            return await interaction.followup.send(f"❌ เขียน `{filename}` ไม่สำเร็จ (ตรวจสิทธิ์ root / path)", ephemeral=True, delete_after=MSG_TTL)
-        add_history("Script Added", f"{filename} → {path}")
-        await interaction.followup.send(f"✅ สร้าง `{filename}` สำเร็จ!", ephemeral=True, delete_after=MSG_TTL)
-        log(f"เพิ่มสคริปต์: {filename}", GREEN)
-
-class DeleteScriptModal(discord.ui.Modal, title='🗑️ ลบสคริปต์ฟาร์ม'):
-    filename_input = discord.ui.TextInput(label='ชื่อไฟล์ (รวมนามสกุล)', placeholder='เช่น farm.lua หรือ config.txt', required=True, max_length=60)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if not is_authorized(interaction.user.id):
-            return await interaction.response.send_message("⛔ ไม่มีสิทธิ์", ephemeral=True, delete_after=MSG_TTL)
-        path = normalize_path(cfg_get(CFG, "autoexec_path"))
-        filename = clean_filename(self.filename_input.value)
-        if not filename or not valid_path(path):
-            return await interaction.response.send_message("❌ ไม่ถูกต้อง", ephemeral=True, delete_after=MSG_TTL)
-
-        await interaction.response.defer(ephemeral=True)
-        audit(interaction, f"del_script file={filename}")
-        q = shlex.quote(f"{path}/{filename}")
-        res = await aroot(f"if [ -f {q} ]; then rm -f {q} && echo OK; else echo FAIL; fi")
-        if res.strip() == 'OK':
-            add_history("Script Deleted", f"{filename} → {path}")
-            await interaction.followup.send(f"🗑️ ลบ `{filename}` แล้ว!", ephemeral=True, delete_after=MSG_TTL)
-            log(f"ลบสคริปต์: {filename}", YELLOW)
-        else:
-            add_history("Script Delete Failed", f"{filename}: ไม่พบไฟล์ โดย {interaction.user.name}")
-            await interaction.followup.send(f"❌ ไม่พบ `{filename}`", ephemeral=True, delete_after=MSG_TTL)
-
 class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการตั้งค่า (Settings)'):
     def __init__(self):
         super().__init__()
@@ -2999,9 +2954,6 @@ class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการต�
 
 def _rejoin_in_progress():
     return bool(STATE["lock"] and STATE["lock"].locked())
-
-async def _followup_temp(interaction, content):
-    return await interaction.followup.send(content, delete_after=MSG_TTL)
 
 class RebootConfirmView(discord.ui.View):
     def __init__(self):
@@ -3209,7 +3161,7 @@ class ControlView(discord.ui.View):
             self.btn_stats, self.btn_rejoin, self.btn_pause, self.btn_resume, self.btn_stop,
             self.btn_map, self.btn_settings, self.btn_ram, self.btn_termux_junk,
             self.btn_clear_logs, self.btn_phone_check, self.btn_history, self.btn_clear_history,
-            self.btn_reboot, self.btn_stop_boot,
+            self.btn_reboot, self.btn_stop_boot, self.btn_nuke_roblox_chrome,
         )
         for item in tuple(self.children):
             self.remove_item(item)
@@ -3364,84 +3316,6 @@ class ControlView(discord.ui.View):
     async def btn_map(self, interaction, button):
         await interaction.response.send_modal(MapModal())
 
-    async def btn_check_exec(self, interaction, button):
-        path = normalize_path(cfg_get(CFG, "autoexec_path"))
-        who = interaction.user.name
-        await interaction.response.defer()
-
-        if not path:
-            add_history("Check AutoExec", f"โดย {who}: ยังไม่ได้ตั้งค่า AutoExec Path")
-            return await _followup_temp(interaction, "❌ ยังไม่ได้ตั้งค่า AutoExec Path")
-        if not valid_path(path):
-            add_history("Check AutoExec", f"โดย {who}: Path ไม่ถูกต้อง ({path})")
-            return await _followup_temp(interaction, 
-                f"❌ Path ไม่ถูกต้อง: `{path}`\n"
-                f"💡 ต้องขึ้นต้นด้วย `/sdcard`, `/storage`, `/mnt/sdcard`, `/data/media` หรือ `/data/local/tmp`"
-            )
-
-        q = shlex.quote(path)
-        script = (
-            f'echo "TARGET:{path}"; '
-            f'if [ -d {q} ]; then echo "STATUS:FOUND"; '
-            f'  echo "---LS---"; ls -la {q} 2>&1 | head -60; echo "---ENDLS---"; '
-            f'elif [ -e {q} ]; then echo "STATUS:NOT_DIR"; '
-            f'else echo "STATUS:NOT_FOUND"; '
-            f'  P=$(dirname {q}); '
-            f'  if [ -d "$P" ]; then echo "PARENT:FOUND:$P"; '
-            f'    echo "---PARENTLS---"; ls -1 "$P" 2>&1 | head -15; echo "---ENDPARENT---"; '
-            f'  else echo "PARENT:NOT_FOUND:$P"; '
-            f'  fi; '
-            f'fi'
-        )
-        res = await aroot(script)
-
-        if "STATUS:FOUND" in res:
-            files = ""
-            if "---LS---" in res and "---ENDLS---" in res:
-                files = res.split("---LS---")[1].split("---ENDLS---")[0].strip()
-            lines = [ln for ln in files.splitlines() if not re.search(r"\s\.{1,2}\s*$", ln)]
-            body = "\n".join(lines) if lines else "(ว่างเปล่า)"
-            msg = f"📂 **พบโฟลเดอร์** `{path}`\n```\n{body[:1600]}\n```"
-            if len(lines) <= 1:
-                msg += "\n\n💡 กด **📝 เพิ่มสคริปต์** เพื่อสร้างไฟล์ (โฟลเดอร์ถูกสร้างให้อัตโนมัติ)"
-            names = [ln.split()[-1] for ln in lines if ln.split() and not ln.startswith("total")]
-            listing = (": " + ", ".join(names[:8]) + (" ..." if len(names) > 8 else "")) if names else ""
-            add_history("Check AutoExec", f"โดย {who}: พบโฟลเดอร์ {path} ({len(names)} รายการ{listing})")
-            return await _followup_temp(interaction, msg)
-
-        if "STATUS:NOT_DIR" in res:
-            add_history("Check AutoExec", f"โดย {who}: {path} มีอยู่แต่ไม่ใช่โฟลเดอร์")
-            return await _followup_temp(interaction, 
-                f"⚠️ `{path}` มีอยู่แต่ **ไม่ใช่โฟลเดอร์**\n"
-                f"💡 ลองแก้ path ใน **⚙️ ตั้งค่า**"
-            )
-
-        extra = ""
-        if "PARENT:FOUND:" in res:
-            p = res.split("PARENT:FOUND:")[1].split("\n")[0].strip()
-            pc = ""
-            if "---PARENTLS---" in res and "---ENDPARENT---" in res:
-                pc = res.split("---PARENTLS---")[1].split("---ENDPARENT---")[0].strip()
-            extra = f"\n\n📁 **โฟลเดอร์แม่:** `{p}`\n```\n{pc[:800]}\n```"
-        elif "PARENT:NOT_FOUND:" in res:
-            p = res.split("PARENT:NOT_FOUND:")[1].split("\n")[0].strip()
-            extra = f"\n\n❌ โฟลเดอร์แม่ก็ไม่มี: `{p}`"
-
-        parent_note = "โฟลเดอร์แม่มีอยู่" if "PARENT:FOUND:" in res else "โฟลเดอร์แม่ก็ไม่มี"
-        add_history("Check AutoExec", f"โดย {who}: ไม่พบโฟลเดอร์ {path} ({parent_note})")
-        await _followup_temp(interaction, 
-            f"❌ **ไม่พบโฟลเดอร์** `{path}`{extra}\n\n"
-            f"💡 **วิธีสร้าง:**\n"
-            f"• กดปุ่ม **📝 เพิ่มสคริปต์** (จะสร้างโฟลเดอร์ให้อัตโนมัติ)\n"
-            f"• หรือใช้ **⚙️ ตั้งค่า** แก้ path เป็นโฟลเดอร์ที่มีอยู่"
-        )
-
-    async def btn_add_script(self, interaction, button):
-        await interaction.response.send_modal(AddScriptModal())
-
-    async def btn_del_script(self, interaction, button):
-        await interaction.response.send_modal(DeleteScriptModal())
-
     @discord.ui.button(label="ตั้งค่า", emoji="⚙️", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_settings")
     async def btn_settings(self, interaction, button):
         await interaction.response.send_modal(SettingsModal())
@@ -3500,6 +3374,39 @@ class ControlView(discord.ui.View):
             f"🚀 **สถานะ Termux:Boot**\n{enabled_state}\nแอป: **{app_state}** · สคริปต์: **{script_state}**\n"
             f"โหมดรันปัจจุบัน: **{'Service' if boot['service'] else 'Manual'}**\nเลือกวิธีหยุด:",
             view=BootStopView(), ephemeral=True, delete_after=MSG_TTL)
+
+    @discord.ui.button(
+        label="ล้าง Roblox & Chrome",
+        emoji="💣",
+        style=discord.ButtonStyle.danger,
+        row=3,
+        custom_id="btn_nuke_roblox_chrome",
+    )
+    async def btn_nuke_roblox_chrome(self, interaction, button):
+        async def _do(inter):
+            audit(inter, "nuke_roblox_and_chrome")
+            log("💣 บังคับถอน Roblox + ลบข้อมูล Roblox และ Google Chrome", RED, force_redraw=True)
+            ok, raw = await asyncio.to_thread(force_uninstall_and_wipe_roblox_and_chrome)
+            add_history(
+                "Uninstall & Wipe Roblox + Chrome",
+                f"โดย {inter.user.name} ({'สำเร็จ' if ok else 'ไม่ครบ'})",
+            )
+            if not ok:
+                return f"❌ ดำเนินการไม่สำเร็จ: `{(raw or 'ไม่มีผลลัพธ์')[:200]}`"
+            uninstalled = "UNINSTALLED_OK" in raw
+            return (
+                f"💣 **ดำเนินการเสร็จสิ้น** ({'ถอน Roblox แล้ว' if uninstalled else 'ตรวจพบไฟล์/แพ็กเกจ Roblox คงเหลือ'})\n"
+                f"• บังคับถอนการติดตั้ง Roblox (`{PACKAGE_NAME}`)\n"
+                f"• ลบข้อมูลและ Log ของ Roblox ทั้งหมด\n"
+                f"• ลบข้อมูลของ Google Chrome (`{CHROME_PACKAGE_NAME}`)"
+            )
+
+        await interaction.response.send_message(
+            "⚠️ **ยืนยันการบังคับถอนการติดตั้ง Roblox, ลบข้อมูล Roblox ทั้งหมด และลบข้อมูล Google Chrome?**",
+            view=ConfirmActionView(_do),
+            ephemeral=True,
+            delete_after=MSG_TTL,
+        )
 
 _LOCK_FH = [None]
 
@@ -3777,19 +3684,12 @@ class Monitor:
 
         STATE["fail_count"] += 1
         fails = STATE["fail_count"]
-        delay = min(30 * (fails - 1), 300)
         msg = f"⚠️ **ปัญหา:** {reason}\n🔄 Rejoin ครั้งที่ {fails}"
-        if delay:
-            msg += f" (รอ {delay}s)"
         if fails >= MAX_FAILS_ALERT:
             msg += "\n🚨 **Rejoin หลายครั้งติด!** ตรวจสอบเครื่อง/ไอดี"
         if channel:
             await send_bot_report(channel, msg, True)
-        if delay:
-            await self.hb_sleep(delay)
-            if STATE["paused"]:
-                return
-        await do_rejoin(channel, "✅ **Rejoin สำเร็จ**", f"ตรวจพบปัญหา: {reason}")
+        await do_rejoin(channel, "✅ **Rejoin สำเร็จ**", f"ตรวจพบปัญหา: {reason}", force=(fails >= 2))
 
     async def _periodic_tasks(self, channel, now):
         cfg = self.cfg
@@ -4255,17 +4155,7 @@ def self_update(cfg, wait_seconds=90):
         return EXIT_ERROR, f"เขียนไฟล์อัปเดตไม่สำเร็จ: {e}"
     return EXIT_UPDATED, f"อัปเดตไฟล์ {path} แล้ว ({old_id[:8] or '-'} → {new_id[:8]}) โดยไม่สำรองไฟล์เวอร์ชันเก่า"
 
-def rollback_update():
-    # รองรับคำสั่งจากสคริปต์บูตรุ่นเก่าที่อาจยังเรียก --rollback
-    # รุ่นนี้ไม่เก็บไฟล์สำรองและไม่สามารถย้อนกลับเวอร์ชันได้
-    path = _bot_script_path()
-    try:
-        os.remove(path + ".prev")
-    except OSError:
-        pass
-    return False, "ปิดระบบสำรอง/ย้อนกลับเวอร์ชันเก่าแล้ว ไม่มีไฟล์ .prev ให้กู้คืน"
-
-def _notify_update(cfg, text):
+def _notify_update(text):
     # ไม่ส่งข้อความแจ้งอัปเดตแยกในห้อง Discord เพื่อไม่ให้มีข้อความค้างจาก
     # updater ที่ทำงานแบบ standalone; รายละเอียดจะถูกแสดงใน Dashboard ถาวรตอนบอทเริ่ม
     try:
@@ -4324,21 +4214,8 @@ def _cli_self_update():
         load_history()
         add_history("Self Update", info)
         write_update_note(info)
-        _notify_update(cfg, f"🔄 {info}")
+        _notify_update(f"🔄 {info}")
     return code
-
-def _cli_rollback():
-    wait_storage_ready(30)
-    cfg = load_config()
-    ok, info = rollback_update()
-    print(info)
-    logger.info(f"[UPDATE] {info}")
-    if ok:
-        load_history()
-        add_history("Update Rollback", info)
-        write_update_note(f"ย้อนกลับเวอร์ชัน: {info}")
-        _notify_update(cfg, f"⏪ {info}")
-    return 0 if ok else 1
 
 def menu_b_update_settings():
     on = cfg_get(CFG, "auto_update")
@@ -4501,8 +4378,6 @@ def main():
         sys.exit(_cli_send(sys.argv))
     if "--self-update" in sys.argv:
         sys.exit(_cli_self_update())
-    if "--rollback" in sys.argv:
-        sys.exit(_cli_rollback())
     if "--install-boot" in sys.argv:
         ok, info = install_boot_script()
         print(("OK: " if ok else "ERROR: ") + info)
