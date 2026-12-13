@@ -6,7 +6,6 @@ import json
 import subprocess
 import asyncio
 import io
-import base64
 import re
 import shlex
 import shutil
@@ -339,7 +338,6 @@ setup_log_handler()
 
 RE_PLACE = re.compile(r"\d{1,20}")
 RE_VIP = re.compile(r"[A-Za-z0-9_\-]{1,100}")
-RE_FILE = re.compile(r"[\w\-. ]{1,60}\.(?:lua|txt|json|cfg|ini)", re.IGNORECASE)
 RE_PATH = re.compile(
     r"^/(?:sdcard"
     r"|storage"
@@ -397,16 +395,6 @@ def valid_path(v):
     if any(c in v for c in "\n\r\t;&|`$()<>\\"):
         return False
     return True
-
-def clean_filename(name):
-    name = os.path.basename(str(name).strip())
-    if not name:
-        return None
-    if not re.search(r"\.(lua|txt|json|cfg|ini)$", name, re.IGNORECASE):
-        name += ".lua"
-    if name.startswith(".") or not RE_FILE.fullmatch(name):
-        return None
-    return name
 
 def is_authorized(user_id):
     try:
@@ -1347,15 +1335,6 @@ def _read_cpu_samples():
             return lines[0], lines[1]
     return None
 
-def _txt_bar(pct, width=8):
-    try:
-        pct = max(0.0, min(100.0, float(pct)))
-    except (TypeError, ValueError):
-        pct = 0.0
-    filled = int(round(pct / 100 * width))
-    return "▰" * filled + "▱" * (width - filled)
-
-
 def _read_device_temperature():
     """Read a useful Android thermal sensor without requiring root; return Celsius or None."""
     thermal = []
@@ -1404,7 +1383,7 @@ def _rel_ts(ts):
     return f"<t:{ts}:R>" if ts > 0 else None
 
 def get_discord_embed(dev_name, is_paused, info=None):
-    """สร้าง Dashboard แบบสองคอลัมน์ตาม Control Center UI รุ่นใหม่"""
+    """สร้าง Dashboard แบบกะทัดรัด ดูครบจบในหน้าเดียว"""
     info = info or {}
     cpu_usage = 0.0
     try:
@@ -1447,61 +1426,43 @@ def get_discord_embed(dev_name, is_paused, info=None):
     if (STATE.get("bot_unresponsive") or STATE.get("net_dropped")
             or STATE.get("probe_fail", 0) >= PROBE_FAIL_ALERT):
         color = 0xED4245
-        health = "🔴 SYSTEM ALERT"
+        health_dot = "🔴"
     elif is_paused or STATE.get("key_active"):
         color = 0xFEE75C
-        health = "🟡 SYSTEM ATTENTION"
+        health_dot = "🟡"
     else:
         color = 0x57F287
-        health = "🟢 SYSTEM ONLINE"
+        health_dot = "🟢"
 
-    embed = discord.Embed(color=color, timestamp=discord.utils.utcnow())
-    embed.title = "ROBLOX AUTO BOT"
+    embed = discord.Embed(color=color)
+    pause_tag = " · PAUSED" if is_paused else ""
+    embed.title = f"{health_dot} ROBLOX AUTO BOT · {dev_name}{pause_tag}"
 
     status = str(info.get("status") or get_status_text()).strip()
-    desc = health
-    if status:
-        desc += f"\n> {status}"
-    if is_paused:
-        desc += "  `PAUSED`"
+    desc = f"> {status}" if status else ""
     note = info.get("note")
     if note:
-        desc += "\n> " + str(note).replace("\n", "\n> ")
-    embed.description = desc[:4000]
+        desc += ("\n" if desc else "") + "> " + str(note).replace("\n", "\n> ")
+    if desc:
+        embed.description = desc[:4000]
 
     last_v = _rel_ts(info.get("last_ts")) or "`ยังไม่เคย`"
     next_v = _rel_ts(info.get("next_ts")) or f"`{info.get('auto', '-') or '-'}`"
     embed.add_field(
-        name="🎮 GAME SESSION",
-        value=(f"**Place ID**  `{info.get('place', '-') or '-'}`\n"
-               f"**Rejoin**  `{info.get('rejoin', 0)}` ครั้ง\n"
-               f"**ครั้งล่าสุด**  {last_v}\n"
-               f"**รอบถัดไป**  {next_v}"),
+        name="🎮 เกม & รีจอย",
+        value=(f"ID `{info.get('place', '-') or '-'}` · รีจอย `{info.get('rejoin', 0)}`\n"
+               f"ล่าสุด {last_v} · ถัดไป {next_v}"),
         inline=True,
     )
 
     temp_text = f"{temperature:.1f}°C" if temperature is not None else "N/A"
-    temp_bar = _txt_bar(min(100.0, max(0.0, temperature / 85.0 * 100.0)), 12) if temperature is not None else "—"
-    health_value = (
-        f"CPU  `{_txt_bar(cpu_usage, 12)}` **{cpu_usage:.1f}%**\n"
-        f"RAM  `{_txt_bar(mem_usage_pct, 12)}` **{mem_usage_pct:.1f}%** · ว่าง {mem_avail_pct:.1f}%\n"
-        f"TEMP `{temp_bar}` **{temp_text}**"
+    latency_text = f"{int(latency_ms)}ms" if isinstance(latency_ms, (int, float)) else "-"
+    embed.add_field(
+        name="📊 สถานะเครื่อง",
+        value=(f"CPU `{cpu_usage:.1f}%` · RAM `{mem_usage_pct:.1f}%` · TEMP `{temp_text}`\n"
+               f"เปิด `{uptime_hrs:.1f}ชม.` · Ping `{latency_text}` · `v{BOT_VERSION}`"),
+        inline=True,
     )
-    embed.add_field(name="📊 DEVICE HEALTH", value=health_value, inline=True)
-
-    latency_text = f"{int(latency_ms)}ms" if isinstance(latency_ms, (int, float)) else "กำลังเชื่อมต่อ"
-    device_bot_value = (
-        f"**Device**  `{dev_name}`\n"
-        f"**Bot Version**  `v{BOT_VERSION}`\n"
-        f"เปิดเครื่องมา `{uptime_hrs:.2f}` ชม. · Latency `{latency_text}`"
-    )
-    # Use a full-width row for Device & Bot so the text is no longer squeezed.
-    embed.add_field(name="📱 DEVICE & BOT", value=device_bot_value[:1024], inline=False)
-
-    storage_value = str(info.get("data") or storage_location_text()).splitlines()[0]
-    embed.add_field(name="📁 STORAGE", value=f"`{storage_value[:900]}`", inline=False)
-
-    embed.set_footer(text=f"v{BOT_VERSION}  •  Dashboard updates automatically  •  Alerts auto-delete after {MSG_TTL}s")
     return embed
 
 async def join_roblox_async(cfg):
@@ -1540,7 +1501,13 @@ async def join_roblox_async(cfg):
 
     wait = max(5, int(cfg_get(cfg, "join_wait_seconds")))
     log(f"กำลังรอ Roblox โหลดเข้าแมพ ({wait}s)...", GREEN)
-    await asyncio.sleep(wait)
+    for _ in range(wait):
+        if STATE.get("paused"):
+            log("⏸️ หยุดรอ Rejoin ตามคำสั่งพัก", YELLOW, force_redraw=True)
+            return False
+        await asyncio.sleep(1)
+    if STATE.get("paused"):
+        return False
     proc = await aroot(f"pidof {shlex.quote(PACKAGE_NAME)}", timeout=10)
     if not proc:
         log("❌ ไม่พบโปรเซส Roblox หลังรอโหลด — ตรวจสอบแอป/ลิงก์ VIP/Place ID", RED)
@@ -2211,8 +2178,6 @@ async def _safe_send(channel, critical=False, persistent=False, **kwargs):
             await asyncio.sleep(delay)
     return None
 
-DISCORD_LINK = {"loop": None, "get_channel": None}
-
 def split_discord_text(text, limit=1800, max_chunks=DC_MAX_CHUNKS):
     chunks, cur = [], ""
 
@@ -2237,7 +2202,7 @@ def split_discord_text(text, limit=1800, max_chunks=DC_MAX_CHUNKS):
         chunks[-1] = chunks[-1][:max(1, cut - 40)] + "\n… (ตัดข้อความที่ยาวเกิน)"
     return chunks
 
-async def discord_send_text(channel, text, mention=False, temp=False, critical=False,
+async def discord_send_text(channel, text, mention=False, critical=False,
                             user_ids=None, on_sent=None):
     if channel is None:
         return 0
@@ -2479,13 +2444,11 @@ def _format_auto_rejoin_text():
 async def _send_bot_report_impl(channel, message="", include_screenshot=False):
     if not await _dc_gate(False):
         return
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
     last_rejoin_str = "ยังไม่เคย Rejoin"
     if STATE.get("last_successful_rejoin", 0.0) > 0:
         last_rejoin_str = datetime.fromtimestamp(STATE["last_successful_rejoin"]).strftime("%Y-%m-%d %H:%M:%S")
 
-    content = f"-# 🕒 อัปเดตล่าสุด {now_str}"
+    content = ""
     auto_hrs = float(cfg_get(CFG, 'auto_rejoin_hours'))
     next_ts = (STATE.get("last_auto_rejoin", 0) + auto_hrs * 3600) if auto_hrs > 0 else 0
     if next_ts <= time.time():
@@ -2509,9 +2472,7 @@ async def _send_bot_report_impl(channel, message="", include_screenshot=False):
             DASH["shot_time"] = datetime.now().strftime("%H:%M:%S")
         if img_bytes or DASH["shot_time"]:
             embed.set_image(url="attachment://screenshot.png")
-        if not img_bytes and DASH["shot_time"]:
-            content += f" · 🖼️ ภาพหน้าจอเมื่อ `{DASH['shot_time']}`"
-        content = content[:DISCORD_MSG_LIMIT]
+        content = ""
 
         async with _loop_lock(DASH, "lock"):
             msg, gone = await _get_dash_msg(channel)
@@ -2669,7 +2630,7 @@ async def _phone_freeze_notify(channel, text, temp=False):
         return
     try:
         await asyncio.wait_for(
-            discord_send_text(channel, text, mention=True, temp=temp, critical=not temp),
+            discord_send_text(channel, text, mention=True, critical=not temp),
             timeout=REPORT_TIMEOUT)
     except Exception as e:
         logger.warning(f"ส่งแจ้งเตือนเครื่องค้างไม่สำเร็จ: {e!r}")
@@ -2830,6 +2791,11 @@ async def do_rejoin(channel, done_message, reason="ไม่ระบุสา�
             await delete_key_messages()
 
     touch_heartbeat()
+
+    if STATE.get("paused"):
+        if channel:
+            await send_bot_report(channel, "⏸️ หยุดพักระหว่าง Rejoin แล้ว")
+        return False
 
     if ok:
         try:
@@ -3208,8 +3174,6 @@ class ControlView(discord.ui.View):
 
     @discord.ui.button(label="พัก", emoji="⏸️", style=discord.ButtonStyle.secondary, row=0, custom_id="btn_pause")
     async def btn_pause(self, interaction, button):
-        if _rejoin_in_progress():
-            return await interaction.response.send_message("⏳ กำลัง Rejoin", ephemeral=True, delete_after=MSG_TTL)
         if STATE["paused"]:
             try:
                 await interaction.message.edit(view=ControlView())
@@ -3228,8 +3192,6 @@ class ControlView(discord.ui.View):
 
     @discord.ui.button(label="เดินต่อ", emoji="▶️", style=discord.ButtonStyle.success, row=0, custom_id="btn_resume")
     async def btn_resume(self, interaction, button):
-        if _rejoin_in_progress():
-            return await interaction.response.send_message("⏳ กำลัง Rejoin", ephemeral=True, delete_after=MSG_TTL)
         if not STATE["paused"]:
             try:
                 await interaction.message.edit(view=ControlView())
@@ -3873,9 +3835,6 @@ class Monitor:
             _loop_lock(STATE, "lock")
             bot.add_view(ControlView(sync_buttons=False))
 
-            DISCORD_LINK["loop"] = asyncio.get_running_loop()
-            DISCORD_LINK["get_channel"] = monitor.get_channel
-
             channel = monitor.get_channel()
             if channel:
                 # ลบประกาศอัปเดตค้างจากเวอร์ชันเก่า เฉพาะข้อความของบอทตัวนี้
@@ -3902,9 +3861,7 @@ class Monitor:
             return False
         except KeyboardInterrupt:
             pass
-        finally:
-            DISCORD_LINK["loop"] = None
-            DISCORD_LINK["get_channel"] = None
+
         return True
 
     def _run_standalone(self):
@@ -4095,9 +4052,7 @@ def _validate_update(data):
             or "_schedule_standalone_discord_delete" not in text
             or "discord_dashboard_refresh" not in text
             or "refresh_discord_presence" not in text
-            or "_read_device_temperature" not in text
-            or "DEVICE HEALTH" not in text
-            or "DEVICE & BOT" not in text):
+            or "_read_device_temperature" not in text):
         return "ไม่ใช่ไฟล์บอทที่ถูกต้อง"
     if "--self-update" not in text:
         return "ไฟล์ใหม่ไม่มีระบบอัปเดตอัตโนมัติ"
@@ -4308,7 +4263,7 @@ def menu_b_boot():
     if inst:
         ui_ok(f"สคริปต์บูต: ติดตั้งแล้ว ({BOOT_SCRIPT})")
         if not boot_script_current():
-            ui_warn("สคริปต์บูตเป็นเวอร์ชันเก่า (ยังไม่มีระบบอัปเดต/ย้อนกลับ) — ติดตั้งใหม่เพื่อใช้ฟีเจอร์ล่าสุด")
+            ui_warn("สคริปต์บูตเป็นเวอร์ชันเก่า — ติดตั้งใหม่เพื่อใช้ฟีเจอร์ล่าสุด")
             if ask("ติดตั้งสคริปต์บูตใหม่ทับไหม", " (y/n)").lower() == "y":
                 ok, info = install_boot_script()
                 (ui_ok if ok else ui_err)(info)
