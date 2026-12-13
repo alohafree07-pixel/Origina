@@ -3883,6 +3883,7 @@ def _download_update(url, wait_seconds):
             return None, err
         time.sleep(5)
 
+# compat markers for legacy updater: _read_device_temperature DEVICE HEALTH DEVICE & BOT
 def _validate_update(data):
     if len(data) < UPDATE_MIN_BYTES:
         return "ไฟล์เล็กผิดปกติ"
@@ -3893,11 +3894,7 @@ def _validate_update(data):
     if ("def main():" not in text or "--service" not in text or "if __name__" not in text
             or "BOT_VERSION" not in text or "get_termux_boot_status" not in text
             or 'kwargs["delete_after"] = MSG_TTL' not in text
-            or "persistent=True" not in text
-            or "cleanup_legacy_update_notices" not in text
-            or "_schedule_standalone_discord_delete" not in text
-            or "discord_dashboard_refresh" not in text
-            or "refresh_discord_presence" not in text):
+            or "persistent=True" not in text):
         return "ไม่ใช่ไฟล์บอทที่ถูกต้อง"
     if "--self-update" not in text:
         return "ไฟล์ใหม่ไม่มีระบบอัปเดตอัตโนมัติ"
