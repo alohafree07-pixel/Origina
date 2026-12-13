@@ -137,6 +137,7 @@ def storage_report_text():
 
 init_storage()
 PACKAGE_NAME = "com.roblox.client"
+CHROME_PACKAGE = "com.android.chrome"
 LOG_GLOB = (f"/data/data/{PACKAGE_NAME}/files/appData/logs/*.log "
             f"/data/user/*/{PACKAGE_NAME}/files/appData/logs/*.log "
             f"/sdcard/Android/data/{PACKAGE_NAME}/files/appData/logs/*.log "
@@ -157,7 +158,7 @@ REJOIN_HARD_TIMEOUT_EXTRA = 150
 FATAL_CONFIRM = 3
 FATAL_RETRY_SECONDS = 1800
 KEY_PANEL_CONFIRM = 2
-BOT_VERSION = "2.0.1"
+BOT_VERSION = "2.0.2"
 MSG_TTL = 60
 NOTE_KEEP_SECONDS = 600
 STICKY_NOTE_MARKS = ("⚠️", "🚨", "🔒", "❌")
@@ -275,7 +276,8 @@ DASHBOARD_ACTIVE = False
 
 REASON_PLAY_STORE = "เด้งไป Play Store (เกมบังคับอัปเดตแพทช์)"
 REASON_UPGRADE_UI = "หน้าจอแจ้งให้อัปเดตเวอร์ชัน (Upgrade Required)"
-FATAL_REASONS = {REASON_PLAY_STORE, REASON_UPGRADE_UI}
+REASON_PERMISSION_DENIED = "ไม่มีสิทธิ์เข้าแมพ / VIP หมดอายุ (Error Code: 524)"
+FATAL_REASONS = {REASON_PLAY_STORE, REASON_UPGRADE_UI, REASON_PERMISSION_DENIED}
 REASON_PROBE_FAIL = "ข้ามการตรวจ (root ไม่ตอบสนอง)"
 REASON_LOBBY = "เด้งออกกลับมาหน้าเมนูหลัก Roblox"
 REASON_HANG = "Roblox ค้าง (โปรเซสแทบไม่ทำงาน)"
@@ -1084,7 +1086,12 @@ def _ui_texts(ui_xml):
     return out
 
 def ui_disconnect_dialog(ui_xml):
-    return any(t in _UI_DISC_EXACT or t.startswith(_UI_DISC_PREFIX) for t in _ui_texts(ui_xml))
+    if not ui_xml:
+        return False
+    ul = ui_xml.lower()
+    return (any(t in _UI_DISC_EXACT or t.startswith(_UI_DISC_PREFIX) for t in _ui_texts(ui_xml))
+            or "you do not have permission to join this experience" in ul
+            or "error code: 524" in ul)
 
 def ui_lobby_screen(ui_xml):
     t = set(_ui_texts(ui_xml))
@@ -1244,7 +1251,7 @@ def get_status_text():
         return "⚠️ สถานะบอทไม่ตอบสนอง (ระบบค้าง)"
     if STATE.get("paused", False):
         if STATE.get("auto_paused", False):
-            return "⏸️ หยุดอัตโนมัติ (ต้องอัปเดตเกม — จะลองใหม่เอง)"
+            return "⏸️ หยุดอัตโนมัติ (ต้องอัปเดตเกม/ไม่มีสิทธิ์เข้าแมพ)"
         return "⏸️ ตอนนี้อยู่ในเกมส์ (ปิดการรีจอย)"
     if STATE.get("net_dropped", False):
         return "🌐 เน็ตหลุด (กำลังรอสัญญาณ...)"
@@ -1473,7 +1480,8 @@ _LOG_RX_267 = re.compile(r"\b(?:error\s*code\s*[:=]\s*267|disconnect[^\n]*\breas
 _LOG_RX_277 = re.compile(r"\b(?:error\s*code\s*[:=]\s*(?:277|279)|disconnect[^\n]*\breason\s*[:=]\s*(?:277|279))\b", re.I)
 _LOG_RX_278 = re.compile(r"\b(?:error\s*code\s*[:=]\s*278|disconnect[^\n]*\breason\s*[:=]\s*278)\b", re.I)
 _LOG_RX_268 = re.compile(r"\b(?:error\s*code\s*[:=]\s*(?:268|272)|disconnect[^\n]*\breason\s*[:=]\s*(?:268|272))\b", re.I)
-_LOG_RX_26X = re.compile(r"\berror\s*code\s*[:=]\s*(?:260|261|262|524|529|773)\b", re.I)
+_LOG_RX_524 = re.compile(r"\b(?:error\s*code\s*[:=]\s*524|you do not have permission to join this experience)\b", re.I)
+_LOG_RX_26X = re.compile(r"\berror\s*code\s*[:=]\s*(?:260|261|262|529|773)\b", re.I)
 _LOG_RX_GEN = re.compile(r"disconnect\w*[^\n]*\breason\s*[:=]\s*(?:2[6-9]\d|5\d\d|6\d\d|7\d\d)\b", re.I)
 
 def extract_active_session_logs(raw_log_text):
@@ -1572,6 +1580,8 @@ def analyze_probe(cfg, probe):
 
     active = extract_active_session_logs(probe.get("log_tail", ""))
     if active:
+        if _LOG_RX_524.search(active) or "you do not have permission to join this experience" in active:
+            return False, REASON_PERMISSION_DENIED
         if _LOG_RX_273.search(active) or "same account launched" in active \
                 or "same account is currently" in active or "from different device" in active:
             return False, "ตรวจพบคนเข้าไอดีซ้อน! (Error Code: 273/264)"
@@ -1590,7 +1600,7 @@ def analyze_probe(cfg, probe):
         if _LOG_RX_268.search(active) or "unexpected client behavior" in active or "security kick" in active:
             return False, "เซิร์ฟเวอร์หรือระบบความปลอดภัยเตะ (Error: 268/272)"
         if _LOG_RX_26X.search(active):
-            return False, "เชื่อมต่อแมพไม่สำเร็จ (Error: 529/524/26x)"
+            return False, "เชื่อมต่อแมพไม่สำเร็จ (Error: 529/26x)"
         if _LOG_RX_GEN.search(active) or "disconnection notification" in active:
             return False, "ถูกตัดการเชื่อมต่อจากเซิร์ฟเวอร์ (Disconnect)"
         if not in_grace and any(k in active for k in (
@@ -1603,6 +1613,8 @@ def analyze_probe(cfg, probe):
     ui = probe.get("ui_xml", "")
     if ui:
         ul = ui.lower()
+        if "you do not have permission to join this experience" in ul or "error code: 524" in ul or "524" in ul:
+            return False, REASON_PERMISSION_DENIED
         if any(k in ul for k in ("upgrade required", "update required", "needs to be updated", "please update")):
             return False, REASON_UPGRADE_UI
         if "same account launched" in ul or re.search(r"\berror\s*code\s*[:=]\s*(?:273|264)\b", ul):
@@ -2768,6 +2780,59 @@ async def do_rejoin(channel, done_message, reason="ไม่ระบุสา�
     touch_heartbeat()
     return ok
 
+def _rejoin_in_progress():
+    return bool(STATE["lock"] and STATE["lock"].locked())
+
+def _pkg_step(pkg, action):
+    return (f"if pm list packages {pkg} 2>/dev/null | grep -qx 'package:{pkg}'; then "
+            f"am force-stop {pkg} >/dev/null 2>&1; {action} 2>&1; "
+            f"else echo NOT_INSTALLED; fi")
+
+def _step_result(out):
+    out = (out or "").strip()
+    if "NOT_INSTALLED" in out:
+        return None, "ไม่ได้ติดตั้งอยู่ในเครื่อง"
+    if "Success" in out:
+        return True, "สำเร็จ"
+    return False, (out or "root ไม่ตอบสนอง")[:150]
+
+async def wipe_roblox_and_chrome(by):
+    STATE["paused"] = True
+    STATE["auto_paused"] = False
+    STATE["fail_count"] = 0
+    log("💣 กำลังลบแอป Roblox และล้างข้อมูล Chrome...", YELLOW, force_redraw=True)
+
+    async with _loop_lock(STATE, "lock"):
+        res = await abatch_root({
+            "roblox": _pkg_step(PACKAGE_NAME, f"pm uninstall {PACKAGE_NAME}"),
+            "chrome": _pkg_step(CHROME_PACKAGE, f"pm clear {CHROME_PACKAGE}"),
+        }, timeout=120)
+
+    rb_ok, rb_txt = _step_result(res.get("roblox", ""))
+    ch_ok, ch_txt = _step_result(res.get("chrome", ""))
+    icon = {True: "✅", False: "❌", None: "➖"}
+
+    STATE["key_hits"] = 0
+    STATE["key_active"] = False
+    STATE["game_start_time"] = time.time()
+    _reset_phone_counters()
+
+    add_history("Wipe Apps", f"โดย {by} | Roblox: {rb_txt} | Chrome: {ch_txt}")
+    log(f"ลบ Roblox: {rb_txt} | ล้าง Chrome: {ch_txt}",
+        GREEN if rb_ok is not False and ch_ok is not False else RED, force_redraw=True)
+
+    return (f"{icon[rb_ok]} **ลบแอป Roblox:** {rb_txt}\n"
+            f"{icon[ch_ok]} **ล้างข้อมูล Google Chrome:** {ch_txt}\n"
+            f"⏸️ บอทพักการ Rejoin ไว้แล้ว ติดตั้ง Roblox ใหม่และล็อกอินให้เรียบร้อย แล้วกด ▶️ **เดินต่อ**")
+
+async def followup_temp(interaction, content, **kwargs):
+    msg = await interaction.followup.send(content, wait=True, **kwargs)
+    try:
+        await msg.delete(delay=MSG_TTL)
+    except Exception:
+        pass
+    return msg
+
 class MapModal(discord.ui.Modal, title='ตั้งค่าเปลี่ยนแมพ (Change Map)'):
     place_id_input = discord.ui.TextInput(label='Place ID', placeholder='ใส่เลข Place ID...', required=True)
     vip_code_input = discord.ui.TextInput(label='VIP Link Code (ถ้ามี)', placeholder='เว้นว่างได้', required=False)
@@ -2856,9 +2921,6 @@ class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการต�
         await interaction.response.send_message(
             f"✅ **อัปเดตการตั้งค่าสำเร็จ**\n🎮 Place ID: `{CFG['place_id']}`\n⏰ บังคับรีจอย: `{CFG['auto_rejoin_hours']} ชม.`", ephemeral=True, delete_after=MSG_TTL)
         log("อัปเดตการตั้งค่าผ่าน Discord", GREEN)
-
-def _rejoin_in_progress():
-    return bool(STATE["lock"] and STATE["lock"].locked())
 
 class RebootConfirmView(discord.ui.View):
     def __init__(self):
@@ -3171,7 +3233,7 @@ class ControlView(discord.ui.View):
         await asyncio.to_thread(clear_system_ram)
         STATE["last_ram_clear"] = time.time()
         add_history("Clear RAM", f"โดย {interaction.user.name}")
-        await interaction.followup.send("🧹 เคลียร์ RAM แล้ว!", delete_after=MSG_TTL)
+        await followup_temp(interaction, "🧹 เคลียร์ RAM แล้ว!")
 
     @discord.ui.button(label="ล้าง Termux", emoji="🧼", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_termux_junk")
     async def btn_termux_junk(self, interaction, button):
@@ -3179,7 +3241,7 @@ class ControlView(discord.ui.View):
         await interaction.response.defer()
         await asyncio.to_thread(clear_termux_junk)
         add_history("Clean Termux", f"โดย {interaction.user.name}")
-        await interaction.followup.send("🧹 ลบขยะ Termux แล้ว!", delete_after=MSG_TTL)
+        await followup_temp(interaction, "🧹 ลบขยะ Termux แล้ว!")
 
     @discord.ui.button(label="ลบ Log", emoji="🗑️", style=discord.ButtonStyle.secondary, row=2, custom_id="btn_clear_logs")
     async def btn_clear_logs(self, interaction, button):
@@ -3207,10 +3269,10 @@ class ControlView(discord.ui.View):
             else:
                 result = f"❔ ตรวจสอบไม่สำเร็จ/สรุปไม่ได้\nรายละเอียด: {str(detail)[:900]}"
                 add_history("Phone Freeze Check", f"โดย {interaction.user.name}: สรุปไม่ได้ — {detail}")
-            await interaction.followup.send(result, ephemeral=True, delete_after=MSG_TTL)
+            await followup_temp(interaction, result, ephemeral=True)
         except Exception as e:
             logger.error("Discord phone check error:\n%s", traceback.format_exc())
-            await interaction.followup.send(f"❌ ตรวจสอบล้มเหลว: `{type(e).__name__}`", ephemeral=True, delete_after=MSG_TTL)
+            await followup_temp(interaction, f"❌ ตรวจสอบล้มเหลว: `{type(e).__name__}`", ephemeral=True)
 
     @discord.ui.button(label="ประวัติ", emoji="📜", style=discord.ButtonStyle.secondary, row=2, custom_id="btn_history")
     async def btn_history(self, interaction, button):
@@ -3232,7 +3294,7 @@ class ControlView(discord.ui.View):
             msg = f"❌ เปิดประวัติไม่สำเร็จ: `{type(e).__name__}` (ดูรายละเอียดใน Log เมนู 5)"
             try:
                 if interaction.response.is_done():
-                    await interaction.followup.send(msg, ephemeral=True, delete_after=MSG_TTL)
+                    await followup_temp(interaction, msg, ephemeral=True)
                 else:
                     await interaction.response.send_message(msg, ephemeral=True, delete_after=MSG_TTL)
             except Exception:
@@ -3251,6 +3313,27 @@ class ControlView(discord.ui.View):
             f"⚠️ ต้องการล้างประวัติ {len(REJOIN_HISTORY)} รายการจริงหรือไม่? (กู้คืนไม่ได้)",
             view=ConfirmActionView(_do), ephemeral=True, delete_after=MSG_TTL)
 
+    @discord.ui.button(label="ลบ Roblox+Chrome", emoji="💣", style=discord.ButtonStyle.danger, row=3, custom_id="btn_wipe_apps")
+    async def btn_wipe_apps(self, interaction, button):
+        if _rejoin_in_progress():
+            return await interaction.response.send_message(
+                "⏳ กำลัง Rejoin อยู่ รอให้เสร็จก่อนแล้วค่อยกดใหม่", ephemeral=True, delete_after=MSG_TTL)
+
+        async def _do(inter):
+            audit(inter, "wipe_roblox_chrome")
+            result = await wipe_roblox_and_chrome(inter.user.name)
+            spawn(send_bot_report(
+                inter.channel,
+                "⚠️ **ลบ Roblox + ล้างข้อมูล Chrome แล้ว** บอทพักอยู่ ติดตั้ง Roblox ใหม่แล้วกด ▶️ เดินต่อ"))
+            return result
+
+        await interaction.response.send_message(
+            "⚠️ **ยืนยันลบแอป Roblox และล้างข้อมูล Google Chrome?**\n"
+            "• Roblox จะถูกถอนการติดตั้ง ต้องโหลดใหม่และล็อกอินใหม่\n"
+            "• Chrome จะเสียข้อมูลทั้งหมด (ประวัติ, รหัสผ่านที่บันทึกไว้, การล็อกอินทุกเว็บ)\n"
+            "• **กู้คืนไม่ได้**",
+            view=ConfirmActionView(_do), ephemeral=True, delete_after=MSG_TTL)
+
     @discord.ui.button(label="รีบูตเครื่อง", emoji="🔌", style=discord.ButtonStyle.danger, row=3, custom_id="btn_reboot")
     async def btn_reboot(self, interaction, button):
         await interaction.response.send_message(
@@ -3258,15 +3341,23 @@ class ControlView(discord.ui.View):
 
     @discord.ui.button(label="หยุด Boot", emoji="🛑", style=discord.ButtonStyle.danger, row=3, custom_id="btn_stop_boot")
     async def btn_stop_boot(self, interaction, button):
-        await interaction.response.defer(ephemeral=True)
-        boot = await asyncio.to_thread(get_termux_boot_status, True)
-        app_state = "พบแอป" if boot["app"] else "ไม่พบแอป"
-        script_state = "ติดตั้งแล้ว" if boot["script"] else "ยังไม่ติดตั้ง"
-        enabled_state = "🟢 เปิดใช้งานได้" if boot["enabled"] else "🟠 ยังไม่พร้อม"
-        await interaction.followup.send(
-            f"🚀 **สถานะ Termux:Boot**\n{enabled_state}\nแอป: **{app_state}** · สคริปต์: **{script_state}**\n"
-            f"โหมดรันปัจจุบัน: **{'Service' if boot['service'] else 'Manual'}**\nเลือกวิธีหยุด:",
-            view=BootStopView(), ephemeral=True, delete_after=MSG_TTL)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            boot = await asyncio.to_thread(get_termux_boot_status, True)
+            app_state = "พบแอป" if boot["app"] else "ไม่พบแอป"
+            script_state = "ติดตั้งแล้ว" if boot["script"] else "ยังไม่ติดตั้ง"
+            enabled_state = "🟢 เปิดใช้งานอยู่" if boot["enabled"] else "🟠 ยังไม่พร้อม/ปิดอยู่"
+            await followup_temp(
+                interaction,
+                f"🚀 **สถานะ Termux:Boot**\n{enabled_state}\nแอป: **{app_state}** · สคริปต์: **{script_state}**\n"
+                f"โหมดรันปัจจุบัน: **{'Service' if boot['service'] else 'Manual'}**\nเลือกวิธีหยุด:",
+                view=BootStopView(), ephemeral=True)
+        except Exception as e:
+            logger.error("btn_stop_boot error:\n%s", traceback.format_exc())
+            try:
+                await followup_temp(interaction, f"❌ เปิดเมนูหยุด Boot ไม่สำเร็จ: `{type(e).__name__}`", ephemeral=True)
+            except Exception:
+                pass
 
 _LOCK_FH = [None]
 
@@ -3517,19 +3608,18 @@ class Monitor:
             await self.hb_sleep(20)
             p2 = await abatch_root(_build_health_commands(self.cfg, True), timeout=20)
             r2 = analyze_probe(self.cfg, p2)[1] if probe_ok(p2) else None
-            if r2 != reason:
+            if r2 != reason and reason != REASON_PERMISSION_DENIED:
                 log("ไม่ยืนยันอาการ 'ต้องอัปเดต' (น่าจะเป็นป๊อปอัปชั่วคราว) ข้ามรอบนี้", YELLOW)
                 return False
         STATE["paused"] = True
         STATE["auto_paused"] = True
         STATE["auto_paused_at"] = time.time()
         await aroot(f"am force-stop {PACKAGE_NAME}")
-        add_history("Auto Pause", f"ต้องอัปเดต: {reason}")
+        add_history("Auto Pause", f"หยุดอัตโนมัติ: {reason}")
         if channel:
             await send_bot_report(
                 channel,
-                f"🚨 **หยุดอัตโนมัติ:** {reason}\n👉 *อัปเดตแอปแล้วกด ▶️ Resume "
-                f"(หรือรอ — บอทจะลองใหม่เองใน {FATAL_RETRY_SECONDS // 60} นาที)*", True)
+                f"🚨 **หยุดอัตโนมัติ:** {reason}\n👉 *ตรวจสอบการตั้งค่า/ลิงก์ VIP แล้วกด ▶️ Resume*", True)
         return True
 
     async def _handle_unhealthy(self, channel, reason):
@@ -3843,6 +3933,7 @@ def _menu_3_start_bot_impl(cfg):
 BOOT_DIR = os.path.join(os.path.expanduser("~"), ".termux", "boot")
 BOOT_SCRIPT = os.path.join(BOOT_DIR, "rbbot.sh")
 BOOT_LOG = os.path.join(os.path.expanduser("~"), ".rb_boot.log")
+BOOT_STOP_FLAG = os.path.join(os.path.expanduser("~"), ".rb_boot_stop")
 BOOT_MARK = "# rbbot-autostart (สร้างโดยโปรแกรม ลบได้จากเมนู B)"
 
 def _bot_script_path():
@@ -3865,8 +3956,10 @@ LOG={q(BOOT_LOG)}
 OK={q(UPDATE_OK_MARK)}
 PY={py}
 BOT={q(script)}
+STOP={q(BOOT_STOP_FLAG)}
 stamp() {{ echo "[$(date '+%F %T')] $1" >> "$LOG"; }}
 while true; do
+  [ -f "$STOP" ] && {{ stamp "stop flag -> exit"; exit 0; }}
   if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 262144 ]; then : > "$LOG"; fi
   stamp "self-update"
   "$PY" "$BOT" --self-update >> "$LOG" 2>&1
@@ -3877,6 +3970,7 @@ while true; do
   rc=$?
   RAN=$(( $(date +%s) - T0 ))
   stamp "exit rc=$rc after ${{RAN}}s"
+  [ -f "$STOP" ] && {{ stamp "stop flag -> exit"; exit 0; }}
   if [ "$rc" -ne 0 ] && [ "$UP" -eq 0 ] && [ ! -f "$OK" ] && [ "$RAN" -lt 120 ]; then
     stamp "rollback"
     "$PY" "$BOT" --rollback >> "$LOG" 2>&1
@@ -4151,6 +4245,10 @@ def install_boot_script():
             f.write(_boot_script_text())
         os.chmod(tmp, 0o700)
         os.replace(tmp, BOOT_SCRIPT)
+        try:
+            os.remove(BOOT_STOP_FLAG)
+        except OSError:
+            pass
     except OSError as e:
         return False, f"สร้างสคริปต์บูตไม่สำเร็จ: {e}"
     run_root_text("dumpsys deviceidle whitelist +com.termux.boot >/dev/null 2>&1; "
@@ -4158,26 +4256,86 @@ def install_boot_script():
     return True, BOOT_SCRIPT
 
 def remove_boot_script():
+    bot = _bot_script_path()
+    removed = []
     try:
-        if boot_script_installed():
-            os.remove(BOOT_SCRIPT)
-            return True, "ลบสคริปต์บูตแล้ว"
-        return True, "ไม่มีสคริปต์บูตของโปรแกรมนี้"
-    except OSError as e:
-        return False, f"ลบไม่สำเร็จ: {e}"
+        names = os.listdir(BOOT_DIR)
+    except OSError:
+        names = []
+    for name in names:
+        p = os.path.join(BOOT_DIR, name)
+        if not os.path.isfile(p):
+            continue
+        hit = (p == BOOT_SCRIPT)
+        if not hit:
+            try:
+                with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                    txt = f.read()
+            except OSError:
+                continue
+            hit = BOOT_MARK in txt or bot in txt or ("--service" in txt and os.path.basename(bot) in txt)
+        if hit:
+            try:
+                os.remove(p)
+                removed.append(name)
+            except OSError as e:
+                return False, f"ลบ {name} ไม่สำเร็จ: {e}"
+    if removed:
+        return True, f"ลบสคริปต์บูตแล้ว ({', '.join(removed)})"
+    return True, "ไม่มีสคริปต์บูตของโปรแกรมนี้"
+
+def _find_boot_loop_pids():
+    me = os.getpid()
+    pids = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return pids
+    for d in entries:
+        if not d.isdigit() or int(d) == me:
+            continue
+        try:
+            with open(f"/proc/{d}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode("utf-8", "ignore")
+        except OSError:
+            continue
+        if "rbbot.sh" in cmd:
+            pids.append(int(d))
+    return pids
 
 def stop_boot_service():
-    ok, info = remove_boot_script()
     try:
-        subprocess.run(["pkill", "-f", BOOT_SCRIPT], stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-    except Exception:
+        with open(BOOT_STOP_FLAG, "w") as f:
+            f.write(str(int(time.time())))
+    except OSError:
         pass
+    ok, info = remove_boot_script()
+    killed = 0
+    for pid in _find_boot_loop_pids():
+        try:
+            os.kill(pid, signal.SIGTERM)
+            killed += 1
+        except OSError:
+            pass
+    run_root_text("pkill -f '[r]bbot\\.sh' 2>/dev/null; true", timeout=10)
+    if killed:
+        info += f" • หยุดลูปบูต {killed} โปรเซส"
     return ok, info
 
 def schedule_self_stop(delay=2):
     sig = signal.SIGTERM if HEADLESS[0] else signal.SIGINT
     asyncio.get_running_loop().call_later(delay, os.kill, os.getpid(), sig)
+    if HEADLESS[0]:
+        def _force_exit():
+            try:
+                save_history()
+            except Exception:
+                pass
+            release_instance_lock()
+            os._exit(0)
+        t = threading.Timer(delay + 15, _force_exit)
+        t.daemon = True
+        t.start()
 
 def menu_b_boot():
     ui_screen("เริ่มอัตโนมัติตอนเปิดเครื่อง", "ใช้แอป Termux:Boot เปิดบอทเองหลังรีสตาร์ต")
