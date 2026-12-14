@@ -3144,6 +3144,16 @@ class ActionMenuView(discord.ui.View):
             f"⚠️ ต้องการล้างประวัติ {len(REJOIN_HISTORY)} รายการจริงหรือไม่? (กู้คืนไม่ได้)",
             view=ConfirmActionView(_do), ephemeral=True, delete_after=MSG_TTL)
 
+    @discord.ui.button(label="อัปเดตบอท", emoji="⬆️", style=discord.ButtonStyle.primary, row=2, custom_id="btn_update")
+    async def btn_update(self, interaction, button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            _, result = await trigger_self_update(f"โดย {interaction.user.name}")
+            await interaction.followup.send(result, ephemeral=True, delete_after=MSG_TTL)
+        except Exception as e:
+            logger.error("Discord self-update error:\n%s", traceback.format_exc())
+            await interaction.followup.send(f"❌ อัปเดตล้มเหลว: `{type(e).__name__}`", ephemeral=True, delete_after=MSG_TTL)
+
     @discord.ui.button(label="รีบูตเครื่อง", emoji="🔌", style=discord.ButtonStyle.danger, row=3, custom_id="btn_reboot")
     async def btn_reboot(self, interaction, button):
         await interaction.response.send_message(
@@ -3314,7 +3324,9 @@ class Monitor:
         self.ready_once = False
 
         if self.use_discord:
-            self.bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
+            intents = discord.Intents.default()
+            intents.message_content = True
+            self.bot = commands.Bot(command_prefix="!", intents=intents)
             self._register_events()
 
         interval = max(5, int(cfg_get(cfg, 'check_interval')))
@@ -3694,6 +3706,62 @@ class Monitor:
                 log("⚠️ หา Channel ไม่เจอ", RED)
 
             await monitor.start_services(channel)
+
+        @bot.command(name="all")
+        async def cmd_all(ctx, action: str = ""):
+            if not is_authorized(ctx.author.id):
+                return
+            if ctx.channel.id != monitor.channel_id:
+                return
+            act = (action or "").strip().lower()
+            tag = f"[{bot.user.name}]" if bot.user else "[Bot]"
+            if act == "pause":
+                STATE["paused"] = True
+                STATE["auto_paused"] = False
+                add_history("Pause (All)", f"โดย {ctx.author.name}")
+                log("⏸️ หยุดพักระบบ (คำสั่ง !all)", YELLOW, force_redraw=True)
+                await _safe_send(ctx.channel, content=f"⏸️ {tag} Pause แล้ว!")
+                await send_bot_report(ctx.channel, "⏸️ หยุดพักจากคำสั่ง !all")
+            elif act == "resume":
+                STATE["paused"] = False
+                STATE["auto_paused"] = False
+                STATE["fail_count"] = 0
+                STATE["probe_fail"] = 0
+                now = time.time()
+                STATE["last_screenshot"] = now
+                STATE["last_auto_rejoin"] = now
+                touch_heartbeat()
+                add_history("Resume (All)", f"โดย {ctx.author.name}")
+                log("▶️ เดินระบบต่อ (คำสั่ง !all)", GREEN, force_redraw=True)
+                await _safe_send(ctx.channel, content=f"▶️ {tag} Resume แล้ว!")
+                await send_bot_report(ctx.channel, "▶️ เดินระบบต่อจากคำสั่ง !all")
+            elif act == "rejoin":
+                if _rejoin_in_progress():
+                    await _safe_send(ctx.channel, content=f"⏳ {tag} กำลัง Rejoin อยู่แล้ว")
+                    return
+                log("🔄 Force Rejoin (คำสั่ง !all)", YELLOW, force_redraw=True)
+                await _safe_send(ctx.channel, content=f"🔄 {tag} กำลังบังคับ Rejoin...")
+                spawn(do_rejoin(ctx.channel, "✅ Force Rejoin เสร็จสิ้น (!all)",
+                                f"คำสั่ง !all โดย {ctx.author.name}", force=True))
+            elif act == "update":
+                await _safe_send(ctx.channel, content=f"⬆️ {tag} กำลังตรวจสอบอัปเดต...")
+                _, result = await trigger_self_update(f"!all โดย {ctx.author.name}")
+                await _safe_send(ctx.channel, content=f"{tag} {result}")
+            elif act == "status":
+                add_history("Get Stats (All)", f"โดย {ctx.author.name}")
+                await send_bot_report(ctx.channel, "📊 อัปเดตสถานะจากคำสั่ง !all", True)
+            elif act == "stop":
+                log("🛑 สั่งปิดเกม (คำสั่ง !all)", YELLOW, force_redraw=True)
+                await aroot(f"am force-stop {PACKAGE_NAME}")
+                add_history("Stop Game (All)", f"โดย {ctx.author.name}")
+                await _safe_send(ctx.channel, content=f"🛑 {tag} ปิดแอป Roblox แล้ว")
+            else:
+                await _safe_send(
+                    ctx.channel,
+                    content=(f"🎛️ {tag} **คำสั่งควบคุมหลายเครื่องพร้อมกัน:**\n"
+                             "`!all pause` · `!all resume` · `!all rejoin` · "
+                             "`!all update` · `!all status` · `!all stop`"),
+                )
 
     def _run_discord(self):
         global DASHBOARD_ACTIVE
@@ -4086,6 +4154,29 @@ def stop_boot_service():
 def schedule_self_stop(delay=2):
     sig = signal.SIGTERM if HEADLESS[0] else signal.SIGINT
     asyncio.get_running_loop().call_later(delay, os.kill, os.getpid(), sig)
+
+def _do_self_restart():
+    release_instance_lock()
+    args = list(sys.argv)
+    if "--service" not in args and "--autostart" not in args:
+        args.append("--autostart")
+    os.execv(sys.executable, [sys.executable] + args)
+
+def schedule_self_restart(delay=2):
+    asyncio.get_running_loop().call_later(delay, _do_self_restart)
+
+async def trigger_self_update(actor="Discord"):
+    code, info = await asyncio.to_thread(self_update, CFG, 30)
+    logger.info(f"[UPDATE] ({actor}) {info}")
+    if code == EXIT_UPDATED:
+        add_history("Self Update", f"{actor}: {info}")
+        write_update_note(info)
+        log(f"⬆️ {info} — กำลังรีสตาร์ตบอท...", GREEN, force_redraw=True)
+        schedule_self_restart(2)
+        return True, f"⬆️ **อัปเดตสำเร็จ!** กำลังรีสตาร์ตบอทอัตโนมัติ...\n-# {info}"
+    if code == EXIT_NO_CHANGE:
+        return False, f"✅ **เป็นเวอร์ชันล่าสุดแล้ว**\n-# {info}"
+    return False, f"❌ **อัปเดตไม่สำเร็จ:** {info}"
 
 def menu_b_boot():
     ui_screen("เริ่มอัตโนมัติตอนเปิดเครื่อง", "ใช้แอป Termux:Boot เปิดบอทเองหลังรีสตาร์ต")
