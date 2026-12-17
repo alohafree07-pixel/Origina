@@ -3367,9 +3367,7 @@ class Monitor:
         self.ready_once = False
 
         if self.use_discord:
-            intents = discord.Intents.default()
-            intents.message_content = True
-            self.bot = commands.Bot(command_prefix="!", intents=intents)
+            self.bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
             self._register_events()
 
         interval = max(5, int(cfg_get(cfg, 'check_interval')))
@@ -3766,63 +3764,102 @@ class Monitor:
             else:
                 log("⚠️ หา Channel ไม่เจอ", RED)
 
+            try:
+                if channel and getattr(channel, "guild", None):
+                    bot.tree.copy_global_to(guild=channel.guild)
+                    await bot.tree.sync(guild=channel.guild)
+                else:
+                    await bot.tree.sync()
+                log("✅ ซิงก์ Slash Commands (/) เรียบร้อย", GREEN)
+            except Exception as e:
+                logger.warning("ซิงก์ Slash Commands ไม่สำเร็จ: %r", e)
+
             await monitor.start_services(channel)
 
-        @bot.command(name="all")
-        async def cmd_all(ctx, action: str = ""):
-            if not is_authorized(ctx.author.id):
+        async def _slash_auth(interaction: discord.Interaction) -> bool:
+            if not is_authorized(interaction.user.id):
+                await interaction.response.send_message("⛔ ไม่มีสิทธิ์", ephemeral=True, delete_after=MSG_TTL)
+                return False
+            return True
+
+        @bot.tree.command(name="menu", description="เปิดแผงปุ่มควบคุมบอททั้งหมด")
+        async def slash_menu(interaction: discord.Interaction):
+            if not await _slash_auth(interaction):
                 return
-            if ctx.channel.id != monitor.channel_id:
+            await interaction.response.send_message(
+                "🎛️ **แผงควบคุมบอท**", view=ActionMenuView(), ephemeral=True, delete_after=MSG_TTL)
+
+        @bot.tree.command(name="status", description="อัปเดตสถานะและแคปหน้าจอบอททันที")
+        async def slash_status(interaction: discord.Interaction):
+            if not await _slash_auth(interaction):
                 return
-            act = (action or "").strip().lower()
-            tag = f"[{bot.user.name}]" if bot.user else "[Bot]"
-            if act == "pause":
-                STATE["paused"] = True
-                STATE["auto_paused"] = False
-                add_history("Pause (All)", f"โดย {ctx.author.name}")
-                log("⏸️ หยุดพักระบบ (คำสั่ง !all)", YELLOW, force_redraw=True)
-                await _safe_send(ctx.channel, content=f"⏸️ {tag} Pause แล้ว!")
-                await send_bot_report(ctx.channel, "⏸️ หยุดพักจากคำสั่ง !all")
-            elif act == "resume":
-                STATE["paused"] = False
-                STATE["auto_paused"] = False
-                STATE["fail_count"] = 0
-                STATE["probe_fail"] = 0
-                now = time.time()
-                STATE["last_screenshot"] = now
-                STATE["last_auto_rejoin"] = now
-                touch_heartbeat()
-                add_history("Resume (All)", f"โดย {ctx.author.name}")
-                log("▶️ เดินระบบต่อ (คำสั่ง !all)", GREEN, force_redraw=True)
-                await _safe_send(ctx.channel, content=f"▶️ {tag} Resume แล้ว!")
-                await send_bot_report(ctx.channel, "▶️ เดินระบบต่อจากคำสั่ง !all")
-            elif act == "rejoin":
-                if _rejoin_in_progress():
-                    await _safe_send(ctx.channel, content=f"⏳ {tag} กำลัง Rejoin อยู่แล้ว")
-                    return
-                log("🔄 Force Rejoin (คำสั่ง !all)", YELLOW, force_redraw=True)
-                await _safe_send(ctx.channel, content=f"🔄 {tag} กำลังบังคับ Rejoin...")
-                spawn(do_rejoin(ctx.channel, "✅ Force Rejoin เสร็จสิ้น (!all)",
-                                f"คำสั่ง !all โดย {ctx.author.name}", force=True))
-            elif act == "update":
-                await _safe_send(ctx.channel, content=f"⬆️ {tag} กำลังตรวจสอบอัปเดต...")
-                _, result = await trigger_self_update(f"!all โดย {ctx.author.name}")
-                await _safe_send(ctx.channel, content=f"{tag} {result}")
-            elif act == "status":
-                add_history("Get Stats (All)", f"โดย {ctx.author.name}")
-                await send_bot_report(ctx.channel, "📊 อัปเดตสถานะจากคำสั่ง !all", True)
-            elif act == "stop":
-                log("🛑 สั่งปิดเกม (คำสั่ง !all)", YELLOW, force_redraw=True)
-                await aroot(f"am force-stop {PACKAGE_NAME}")
-                add_history("Stop Game (All)", f"โดย {ctx.author.name}")
-                await _safe_send(ctx.channel, content=f"🛑 {tag} ปิดแอป Roblox แล้ว")
-            else:
-                await _safe_send(
-                    ctx.channel,
-                    content=(f"🎛️ {tag} **คำสั่งควบคุมหลายเครื่องพร้อมกัน:**\n"
-                             "`!all pause` · `!all resume` · `!all rejoin` · "
-                             "`!all update` · `!all status` · `!all stop`"),
-                )
+            await interaction.response.defer(ephemeral=True)
+            add_history("Get Stats (/)", f"โดย {interaction.user.name}")
+            ch = monitor.get_channel() or interaction.channel
+            await send_bot_report(ch, "📊 อัปเดตสถานะจาก /status", True)
+            await interaction.followup.send("✅ อัปเดต Dashboard แล้ว", ephemeral=True, delete_after=MSG_TTL)
+
+        @bot.tree.command(name="rejoin", description="บังคับ Rejoin เข้าแมพทันที")
+        async def slash_rejoin(interaction: discord.Interaction):
+            if not await _slash_auth(interaction):
+                return
+            if _rejoin_in_progress():
+                return await interaction.response.send_message("⏳ กำลัง Rejoin อยู่แล้ว", ephemeral=True, delete_after=MSG_TTL)
+            log("🔄 Force Rejoin (/rejoin)", YELLOW, force_redraw=True)
+            await interaction.response.send_message("🔄 กำลังบังคับ Rejoin...", ephemeral=True, delete_after=MSG_TTL)
+            ch = monitor.get_channel() or interaction.channel
+            spawn(do_rejoin(ch, "✅ Force Rejoin เสร็จสิ้น (/rejoin)",
+                            f"คำสั่ง /rejoin โดย {interaction.user.name}", force=True))
+
+        @bot.tree.command(name="pause", description="หยุดพักการเฝ้าจอและ Rejoin ชั่วคราว")
+        async def slash_pause(interaction: discord.Interaction):
+            if not await _slash_auth(interaction):
+                return
+            STATE["paused"] = True
+            STATE["auto_paused"] = False
+            add_history("Pause (/)", f"โดย {interaction.user.name}")
+            log("⏸️ หยุดพักระบบ (/pause)", YELLOW, force_redraw=True)
+            await interaction.response.send_message("⏸️ Pause แล้ว!", ephemeral=True, delete_after=MSG_TTL)
+            ch = monitor.get_channel() or interaction.channel
+            if ch:
+                spawn(send_bot_report(ch, "⏸️ หยุดพักจาก /pause"))
+
+        @bot.tree.command(name="resume", description="เดินระบบเฝ้าจอและ Auto Rejoin ต่อ")
+        async def slash_resume(interaction: discord.Interaction):
+            if not await _slash_auth(interaction):
+                return
+            STATE["paused"] = False
+            STATE["auto_paused"] = False
+            STATE["fail_count"] = 0
+            STATE["probe_fail"] = 0
+            now = time.time()
+            STATE["last_screenshot"] = now
+            STATE["last_auto_rejoin"] = now
+            touch_heartbeat()
+            add_history("Resume (/)", f"โดย {interaction.user.name}")
+            log("▶️ เดินระบบต่อ (/resume)", GREEN, force_redraw=True)
+            await interaction.response.send_message("▶️ Resume แล้ว!", ephemeral=True, delete_after=MSG_TTL)
+            ch = monitor.get_channel() or interaction.channel
+            if ch:
+                spawn(send_bot_report(ch, "▶️ เดินระบบต่อจาก /resume"))
+
+        @bot.tree.command(name="stop", description="สั่งปิดแอป Roblox ทันที")
+        async def slash_stop(interaction: discord.Interaction):
+            if not await _slash_auth(interaction):
+                return
+            await interaction.response.defer(ephemeral=True)
+            log("🛑 สั่งปิดเกม (/stop)", YELLOW, force_redraw=True)
+            await aroot(f"am force-stop {PACKAGE_NAME}")
+            add_history("Stop Game (/)", f"โดย {interaction.user.name}")
+            await interaction.followup.send("🛑 ปิดแอป Roblox แล้ว", ephemeral=True, delete_after=MSG_TTL)
+
+        @bot.tree.command(name="update", description="อัปเดตบอทจาก GitHub และรีสตาร์ตตัวเองทันที")
+        async def slash_update(interaction: discord.Interaction):
+            if not await _slash_auth(interaction):
+                return
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            _, result = await trigger_self_update(f"/update โดย {interaction.user.name}")
+            await interaction.followup.send(result, ephemeral=True, delete_after=MSG_TTL)
 
     def _run_discord(self):
         global DASHBOARD_ACTIVE
