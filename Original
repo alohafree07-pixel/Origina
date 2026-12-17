@@ -1819,6 +1819,7 @@ def print_ui(cfg):
         _menu_item("1", "ตั้งค่าแมพ", hint="Place ID / VIP"),
         _menu_item("2", "ตั้งค่า Discord Bot", hint="Token"),
         _menu_item("3", "เริ่มเฝ้าจอ & Auto Rejoin", C_OK),
+        _menu_item("4", "Preset Bot", hint="Place ID / Discord"),
         _menu_item("5", "ดู Log ล่าสุด"),
         _menu_item("6", "ตั้งค่าตรวจเครื่องค้าง"),
         _menu_item("7", "ดูที่เก็บไฟล์ข้อมูล"),
@@ -1895,6 +1896,61 @@ def menu_2_set_bot(cfg):
     else:
         ui_ok("Discord ตั้งค่าครบ → จะใช้ Discord Bot อัตโนมัติ")
     pause_enter()
+
+PRESET_PLACE_ID = "8304191830"
+PRESET_CHANNEL_ID = "1568962550731902986"
+PRESET_ALLOWED_USERS = [809248455892533309, 1033594948882280538]
+PRESET_DISCORD_TOKENS = {
+    "1": ("Bot Discord 1", "MTI1MzMzNTIxMjQ2OTc4MDU2MA.G_kMLJ.4ewXwQzhcx-mp190w2wZiE2AbIJJkAkTJNyzq4"),
+    "2": ("Bot Discord 2", "MTI1NzMwNjIwMDY0NzY2MzY5Ng.GMAiqu.tfN4KGjxSCdB9GMVc_x17Sb8T_BrCr32Em3Zgs"),
+}
+
+def menu_4_preset_bot(cfg):
+    while True:
+        ui_screen("Preset Bot", "เลือกใช้ค่าตั้งค่าที่บันทึกไว้ล่วงหน้า")
+        rows = [
+            b_top("เลือก Preset"),
+            _menu_item("1", "Preset Place ID", hint=PRESET_PLACE_ID),
+            _menu_item("2", "Preset Bot Discord", hint="2 ตัวเลือก"),
+            _menu_item("0", "กลับเมนูหลัก", C_DIM),
+            b_bot(),
+            "",
+        ]
+        _out(*rows)
+        c = ask("เลือก Preset", " [1/2/0]")
+        if c == "1":
+            cfg["place_id"] = PRESET_PLACE_ID
+            save_config(cfg)
+            ui_ok(f"ตั้งค่า Place ID เป็น {PRESET_PLACE_ID} เรียบร้อย")
+            time.sleep(1.5)
+        elif c == "2":
+            ui_screen("Preset Bot Discord", "เลือก Token บอท Discord ที่ต้องการใช้งาน")
+            rows2 = [
+                b_top("เลือก Bot Discord"),
+                _menu_item("1", PRESET_DISCORD_TOKENS["1"][0], hint=f"{PRESET_DISCORD_TOKENS['1'][1][:10]}..."),
+                _menu_item("2", PRESET_DISCORD_TOKENS["2"][0], hint=f"{PRESET_DISCORD_TOKENS['2'][1][:10]}..."),
+                _menu_item("0", "ย้อนกลับ", C_DIM),
+                b_bot(),
+                "",
+            ]
+            _out(*rows2)
+            t = ask("เลือกตัวเลือก", " [1/2/0]")
+            if t in PRESET_DISCORD_TOKENS:
+                label, tok = PRESET_DISCORD_TOKENS[t]
+                cfg["bot_token"] = tok
+                cfg["channel_id"] = PRESET_CHANNEL_ID
+                cfg["allowed_users"] = list(PRESET_ALLOWED_USERS)
+                save_config(cfg)
+                ui_ok(f"ตั้งค่า {label} + ห้อง {PRESET_CHANNEL_ID} + ผู้ควบคุม 2 คน เรียบร้อย")
+                time.sleep(1.5)
+            elif t and t != "0":
+                ui_err(f"ไม่มีตัวเลือก '{t}'")
+                time.sleep(1)
+        elif c == "0" or not c:
+            return
+        else:
+            ui_err(f"ไม่มีตัวเลือก '{c}'")
+            time.sleep(1)
 
 def menu_5_log():
     ui_screen("Log ล่าสุด")
@@ -4303,6 +4359,8 @@ def main():
                 menu_2_set_bot(CFG)
             elif choice == "3":
                 menu_3_start_bot(CFG)
+            elif choice == "4":
+                menu_4_preset_bot(CFG)
             elif choice == "5":
                 menu_5_log()
             elif choice == "6":
