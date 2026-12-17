@@ -138,6 +138,7 @@ UI_TMP = "/data/local/tmp/orig_ui.xml"
 MAX_FAILS_ALERT = 5
 MAX_LOOP_RESTARTS = 5
 DISCORD_OFFLINE_THRESHOLD = 60
+DISCORD_DEAD_KILL_SECONDS = 300
 REJOIN_USER_COOLDOWN = 30
 MAX_HISTORY_RECORDS = 200
 PROBE_FAIL_ALERT = 4
@@ -1826,6 +1827,7 @@ def print_ui(cfg):
         _menu_item("8", "รีสตาร์ตมือถือ"),
         _menu_item("9", "ส่งข้อความไป Discord", hint="ผ่านบอท"),
         _menu_item("B", "เริ่มอัตโนมัติตอนเปิดเครื่อง", hint="Termux:Boot" if dc else "ต้องตั้ง Discord ก่อน"),
+        _menu_item("K", "หยุด Termux:Boot ที่ค้างอยู่", C_WARN, hint="Kill โปรเซสเก่า"),
         _menu_item("0", "ออกจากโปรแกรม", C_DIM),
         b_bot(),
         "",
@@ -3656,8 +3658,24 @@ class Monitor:
             await self.hb_sleep(min(60, 5 * n))
         touch_heartbeat()
 
+    def _force_kill_self(self, reason):
+        log(f"💀 {reason} — บังคับปิดโปรเซสตัวเองทันที", RED, force_redraw=True)
+        add_history("Self Kill", reason)
+        for h in list(logger.handlers):
+            try:
+                h.flush()
+            except Exception:
+                pass
+        release_instance_lock()
+        os._exit(1)
+
     async def _watchdog_body(self):
         flush_dashboard()
+        if self.use_discord and self.bot:
+            await check_discord_health(self.bot, self.get_channel())
+            off_since = STATE.get("discord_offline_since", 0.0)
+            if off_since > 0 and (time.time() - off_since) >= DISCORD_DEAD_KILL_SECONDS:
+                self._force_kill_self(f"บอท Discord ไม่ทำงานต่อเนื่องเกิน {DISCORD_DEAD_KILL_SECONDS // 60} นาที")
         if STATE.get("paused") or STATE.get("last_heartbeat", 0) == 0:
             return
         if _rejoin_in_progress():
@@ -3665,6 +3683,8 @@ class Monitor:
                 return
         elapsed = time.time() - STATE["last_heartbeat"]
         limit = max(WATCHDOG_TIMEOUT, int(cfg_get(self.cfg, 'check_interval')) * 4)
+        if elapsed > limit * 2:
+            self._force_kill_self(f"ลูปเฝ้าจอค้างไม่ตอบสนองนาน {int(elapsed)} วินาที")
         if elapsed > limit and not STATE.get("bot_unresponsive"):
             STATE["bot_unresponsive"] = True
             log(f"🚨 บอทไม่ตอบสนองมานาน {int(elapsed)} วินาที!", RED, force_redraw=True)
@@ -4234,6 +4254,69 @@ async def trigger_self_update(actor="Discord"):
         return False, f"✅ **เป็นเวอร์ชันล่าสุดแล้ว**\n-# {info}"
     return False, f"❌ **อัปเดตไม่สำเร็จ:** {info}"
 
+def kill_stale_boot_processes():
+    """หยุดสคริปต์ Termux:Boot และโปรเซสบอทเดิมที่ค้างอยู่ (ไม่ฆ่าโปรเซสปัจจุบัน)"""
+    my_pid = os.getpid()
+    killed = []
+
+    # 1. หยุดสคริปต์ลูป rbbot.sh ของ Termux:Boot
+    try:
+        r = subprocess.run(["pkill", "-9", "-f", BOOT_SCRIPT], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        if r.returncode == 0:
+            killed.append("สคริปต์ Termux:Boot (rbbot.sh)")
+    except Exception:
+        pass
+
+    # 2. ตรวจและหยุดโปรเซสจากไฟล์ล็อก ~/.rb_lock
+    try:
+        if os.path.isfile(LOCK_FILE):
+            with open(LOCK_FILE, "r", encoding="utf-8") as f:
+                raw_pid = f.read().strip()
+            if raw_pid.isdigit():
+                pid = int(raw_pid)
+                if pid != my_pid:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                        killed.append(f"โปรเซสบอทเดิม (PID {pid})")
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+    # 3. กวาดโปรเซส --service / --autostart อื่นๆ ที่อาจค้างอยู่
+    try:
+        out = subprocess.check_output(["pgrep", "-f", "--", "--service|--autostart"],
+                                      stderr=subprocess.DEVNULL, timeout=10).decode("utf-8", errors="replace")
+        for ln in out.splitlines():
+            ln = ln.strip()
+            if ln.isdigit():
+                pid = int(ln)
+                if pid != my_pid:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                        killed.append(f"โปรเซสเบื้องหลัง (PID {pid})")
+                    except OSError:
+                        pass
+    except Exception:
+        pass
+
+    return killed
+
+def menu_k_kill_boot():
+    ui_screen("หยุด Termux:Boot ที่ค้างอยู่", "เคลียร์โปรเซสบอทเบื้องหลังเดิมก่อนเริ่มใช้งานใหม่")
+    killed = kill_stale_boot_processes()
+    if killed:
+        for item in killed:
+            ui_ok(f"หยุดแล้ว: {item}")
+        add_history("Kill Stale Boot", ", ".join(killed))
+        ui_ok("เคลียร์โปรเซสค้างเรียบร้อย — พร้อมเริ่มใช้งานใหม่จากเมนู 3")
+    else:
+        ui_info("ไม่พบโปรเซส Termux:Boot หรือบอทที่ค้างอยู่")
+    pause_enter()
+
 def menu_b_boot():
     ui_screen("เริ่มอัตโนมัติตอนเปิดเครื่อง", "ใช้แอป Termux:Boot เปิดบอทเองหลังรีสตาร์ต")
     if not discord_configured(CFG):
@@ -4352,7 +4435,7 @@ def main():
     try:
         while True:
             print_ui(CFG)
-            choice = ask("เลือกเมนู", " [0-9/B]")
+            choice = ask("เลือกเมนู", " [0-9/B/K]")
             if choice == "1":
                 menu_1_set_map(CFG)
             elif choice == "2":
@@ -4373,6 +4456,8 @@ def main():
                 menu_9_send_message(CFG)
             elif choice.lower() == "b":
                 menu_b_boot()
+            elif choice.lower() == "k":
+                menu_k_kill_boot()
             elif choice == "0":
                 sys.exit(0)
             elif choice:
