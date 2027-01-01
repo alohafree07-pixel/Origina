@@ -149,7 +149,7 @@ REJOIN_HARD_TIMEOUT_EXTRA = 150
 FATAL_CONFIRM = 3
 FATAL_RETRY_SECONDS = 1800
 KEY_PANEL_CONFIRM = 2
-BOT_VERSION = "2.4.1"
+BOT_VERSION = "2.5.0"
 MSG_TTL = 60  # ทุกข้อความที่บอทส่งจะถูกลบอัตโนมัติภายใน 60 วินาที
 CONFIRM_MSG_TTL = 180  # ข้อความยืนยันปุ่มอันตรายให้เวลาอ่านและรันคำสั่งนานขึ้น
 DEFAULT_TARGET_SW_DP = 800  # ค่า Smallest Width (dp) สำหรับ 1-Click Setting
@@ -200,7 +200,6 @@ DEFAULT_CONFIG = {
     "auto_rejoin_hours": 0.0,
     "join_wait_seconds": 35,
     "log_tail_lines": 1000,
-    "autoexec_path": "/sdcard/Delta/autoexec",
     "startup_grace_seconds": 90,
     "log_stale_seconds": 180,
     "rejoin_cooldown_seconds": 45,
@@ -340,13 +339,6 @@ setup_log_handler()
 
 RE_PLACE = re.compile(r"\d{1,20}")
 RE_VIP = re.compile(r"[A-Za-z0-9_\-]{1,100}")
-RE_PATH = re.compile(
-    r"^/(?:sdcard"
-    r"|storage"
-    r"|mnt/(?:sdcard|user|runtime|media_rw)"
-    r"|data/(?:media|local/tmp)"
-    r")(?:/|$)"
-)
 
 def extract_place_id(v):
     v = str(v).strip()
@@ -378,25 +370,6 @@ def valid_vip(v):
     if v.startswith("share:"):
         return bool(RE_VIP.fullmatch(v[6:]))
     return bool(RE_VIP.fullmatch(v))
-
-def normalize_path(v):
-    v = str(v).strip()
-    while len(v) > 1 and v.endswith("/"):
-        v = v[:-1]
-    return v
-
-def valid_path(v):
-    v = str(v).strip()
-    if not v or ".." in v or "\x00" in v:
-        return False
-    if not RE_PATH.match(v):
-        return False
-    m = re.search(r"/android/(?:data|obb|media)(?:/([^/]+))?", v, re.I)
-    if m and (m.group(1) or "").lower() != PACKAGE_NAME.lower():
-        return False
-    if any(c in v for c in "\n\r\t;&|`$()<>\\"):
-        return False
-    return True
 
 def is_authorized(user_id):
     try:
@@ -2123,73 +2096,6 @@ def menu_2_set_bot(cfg):
         ui_ok("Discord ตั้งค่าครบ → จะใช้ Discord Bot อัตโนมัติ")
     pause_enter()
 
-def menu_4_preset_bot(cfg):
-    while True:
-        ui_screen("Preset แมพ", f"ตั้งค่า Place ID {PRESET_PLACE_ID} อย่างรวดเร็ว")
-        rows = [
-            b_top("เลือก Preset"),
-            _menu_item("1", "ตั้งค่า Place ID", hint=PRESET_PLACE_ID),
-            _menu_item("2", "ตั้งค่า Place ID + ติดตั้ง Boot + เริ่มทันที", C_OK, hint="Preset + B + 3"),
-            _menu_item("3", f"Full 1-Click (Dev + {DEFAULT_TARGET_SW_DP}dp + Preset + Boot + เริ่ม)", C_OK),
-            _menu_item("0", "กลับเมนูหลัก", C_DIM),
-            b_bot(),
-            "",
-        ]
-        _out(*rows)
-        c = ask("เลือกตัวเลือก", " [1/2/3/0]")
-        if c == "1":
-            cfg["place_id"] = PRESET_PLACE_ID
-            save_config(cfg)
-            ui_ok(f"ตั้งค่า Place ID เป็น {PRESET_PLACE_ID} เรียบร้อย")
-            time.sleep(1.5)
-        elif c == "2":
-            cfg["place_id"] = PRESET_PLACE_ID
-            cfg["auto_update"] = True
-            save_config(cfg)
-            ui_ok(f"ตั้งค่า Place ID เป็น {PRESET_PLACE_ID} เรียบร้อย")
-            if discord_configured(cfg):
-                ok_boot, boot_info = install_boot_script()
-                if ok_boot:
-                    ui_ok(f"ติดตั้ง Termux:Boot เรียบร้อย ({boot_info})")
-                else:
-                    ui_warn(f"ติดตั้ง Termux:Boot ไม่สำเร็จ: {boot_info}")
-            else:
-                ui_warn("ข้ามการติดตั้ง Termux:Boot (ยังไม่ได้ตั้งค่า Discord ในเมนู 4)")
-            time.sleep(1.2)
-            menu_3_start_bot(cfg)
-            return
-        elif c == "3":
-            if not has_root():
-                ui_err("ใช้สิทธิ์ root ไม่ได้ — ตรวจสอบสิทธิ์ root ของ Termux ก่อน")
-                time.sleep(2)
-                continue
-            ok_dp, summary_dp, _ = apply_one_click_device_setup(DEFAULT_TARGET_SW_DP)
-            if ok_dp:
-                ui_ok(summary_dp)
-                add_history("1-Click Setup", summary_dp)
-            else:
-                ui_warn(f"ปรับ Smallest Width ไม่สำเร็จ: {summary_dp}")
-            cfg["place_id"] = PRESET_PLACE_ID
-            cfg["auto_update"] = True
-            save_config(cfg)
-            ui_ok(f"ตั้งค่า Place ID เป็น {PRESET_PLACE_ID} เรียบร้อย")
-            if discord_configured(cfg):
-                ok_boot, boot_info = install_boot_script()
-                if ok_boot:
-                    ui_ok(f"ติดตั้ง Termux:Boot เรียบร้อย ({boot_info})")
-                else:
-                    ui_warn(f"ติดตั้ง Termux:Boot ไม่สำเร็จ: {boot_info}")
-            else:
-                ui_warn("ข้ามการติดตั้ง Termux:Boot (ยังไม่ได้ตั้งค่า Discord ในเมนู 4)")
-            time.sleep(1.2)
-            menu_3_start_bot(cfg)
-            return
-        elif c == "0" or not c:
-            return
-        else:
-            ui_err(f"ไม่มีตัวเลือก '{c}'")
-            time.sleep(1)
-
 def menu_5_log():
     ui_screen("Log ล่าสุด")
     show_log(40)
@@ -2633,27 +2539,40 @@ async def cleanup_previous_bot_messages(channel, bot_user_id, keep_message_id=No
         _clear_dash_files()
         DASH["msg"] = None
 
-    # 2. กวาดข้อความเก่าทั้งหมดของบอทตัวนี้ในประวัติห้อง (รวมทั้ง Dashboard เก่า, แจ้งเตือน Key, แจ้งเตือนเน็ตหลุด ฯลฯ)
-    try:
-        async for msg in channel.history(limit=100):
-            if getattr(getattr(msg, "author", None), "id", None) != bot_user_id:
-                continue
-            if keep_message_id and msg.id == keep_message_id:
-                continue
-            if msg.id in deleted_ids:
-                continue
-            try:
-                await _dc_pace()
-                await msg.delete()
-                deleted_ids.add(msg.id)
-            except (discord.NotFound, discord.Forbidden):
-                pass
-            except Exception as exc:
-                logger.warning("ลบข้อความค้างของบอท (%s) ไม่สำเร็จ: %r", msg.id, exc)
-    except discord.Forbidden:
-        logger.info("ข้ามการกวาดประวัติห้อง: บอทไม่มีสิทธิ์ Read Message History")
-    except Exception as e:
-        logger.warning("กวาดข้อความเก่าของบอทไม่สำเร็จ: %r", e)
+    # 2. กวาดข้อความเก่าทั้งหมดของบอทตัวนี้ในประวัติห้อง (ลองลบแบบรวดเดียวผ่าน purge ก่อน ถ้าไม่มีสิทธิ์ Manage Messages จะสลับไปลบทีละข้อความให้อัตโนมัติ)
+    def _is_own_old(m):
+        return (getattr(getattr(m, "author", None), "id", None) == bot_user_id
+                and (not keep_message_id or m.id != keep_message_id))
+
+    purged_ok = False
+    if hasattr(channel, "purge"):
+        try:
+            await _dc_pace()
+            purged = await channel.purge(limit=100, check=_is_own_old, bulk=True)
+            deleted_ids.update(m.id for m in purged)
+            purged_ok = True
+        except discord.Forbidden:
+            purged_ok = False
+        except Exception:
+            purged_ok = False
+
+    if not purged_ok:
+        try:
+            async for msg in channel.history(limit=100):
+                if not _is_own_old(msg) or msg.id in deleted_ids:
+                    continue
+                try:
+                    await _dc_pace()
+                    await msg.delete()
+                    deleted_ids.add(msg.id)
+                except (discord.NotFound, discord.Forbidden):
+                    pass
+                except Exception as exc:
+                    logger.warning("ลบข้อความค้างของบอท (%s) ไม่สำเร็จ: %r", msg.id, exc)
+        except discord.Forbidden:
+            logger.info("ข้ามการกวาดประวัติห้อง: บอทไม่มีสิทธิ์ Read Message History")
+        except Exception as e:
+            logger.warning("กวาดข้อความเก่าของบอทไม่สำเร็จ: %r", e)
 
     if deleted_ids:
         log(f"🧹 ลบข้อความ/Dashboard เก่าที่ค้างอยู่แล้ว {len(deleted_ids)} ข้อความ", CYAN)
@@ -3367,6 +3286,32 @@ class BootStopView(discord.ui.View):
         self.stop()
         await interaction.response.edit_message(content="ยกเลิกแล้ว", view=None)
 
+def _apply_pause_state(actor_text=""):
+    """ตั้งค่าหยุดพักบอท คืนค่า True หากเปลี่ยนสถานะจากกำลังทำงานเป็นพัก"""
+    if STATE.get("paused"):
+        return False
+    STATE["paused"] = True
+    STATE["auto_paused"] = False
+    add_history("Pause", actor_text or "หยุดพักระบบ")
+    log("หยุดพักระบบ", YELLOW, force_redraw=True)
+    return True
+
+def _apply_resume_state(actor_text=""):
+    """ตั้งค่าเดินบอทต่อ คืนค่า True หากเปลี่ยนสถานะจากพักเป็นทำงานต่อ"""
+    if not STATE.get("paused"):
+        return False
+    STATE["paused"] = False
+    STATE["auto_paused"] = False
+    STATE["fail_count"] = 0
+    STATE["probe_fail"] = 0
+    now = time.time()
+    STATE["last_screenshot"] = now
+    STATE["last_auto_rejoin"] = now
+    touch_heartbeat()
+    add_history("Resume", actor_text or "เดินระบบต่อ")
+    log("เดินระบบต่อ", GREEN, force_redraw=True)
+    return True
+
 class ActionMenuView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=MSG_TTL)
@@ -3401,49 +3346,36 @@ class ActionMenuView(discord.ui.View):
         spawn(do_rejoin(interaction.channel, "✅ Force Rejoin เสร็จสิ้น",
                         f"กดปุ่มโดย {interaction.user.name}", force=True))
 
-    @discord.ui.button(label="พัก", emoji="⏸️", style=discord.ButtonStyle.secondary, row=0, custom_id="btn_pause")
+    @discord.ui.button(label="พัก", emoji="⏸️", style=discord.ButtonStyle.secondary, row=0, custom_id="menu_btn_pause")
     async def btn_pause(self, interaction, button):
-        if STATE["paused"]:
-            return await interaction.response.edit_message(
-                content="🎛️ **แผงควบคุมบอท** · ⚠️ หยุดพักอยู่แล้ว", view=ActionMenuView())
-        STATE["paused"] = True
-        STATE["auto_paused"] = False
-        add_history("Pause", f"โดย {interaction.user.name}")
-        log("หยุดพักระบบ", YELLOW, force_redraw=True)
+        changed = _apply_pause_state(f"โดย {interaction.user.name}")
+        status_txt = "⏸️ หยุดพักระบบแล้ว" if changed else "⚠️ หยุดพักอยู่แล้ว"
         await interaction.response.edit_message(
-            content="🎛️ **แผงควบคุมบอท** · ⏸️ หยุดพักระบบแล้ว", view=ActionMenuView())
+            content=f"🎛️ **แผงควบคุมบอท** · {status_txt}", view=ActionMenuView())
         if interaction.channel:
             spawn(send_bot_report(interaction.channel, f"⏸️ หยุดพักระบบโดย {interaction.user.name}"))
 
-    @discord.ui.button(label="เดินต่อ", emoji="▶️", style=discord.ButtonStyle.success, row=0, custom_id="btn_resume")
+    @discord.ui.button(label="เดินต่อ", emoji="▶️", style=discord.ButtonStyle.success, row=0, custom_id="menu_btn_resume")
     async def btn_resume(self, interaction, button):
-        if not STATE["paused"]:
-            return await interaction.response.edit_message(
-                content="🎛️ **แผงควบคุมบอท** · ⚠️ ระบบกำลังทำงานอยู่แล้ว", view=ActionMenuView())
-        STATE["paused"] = False
-        STATE["auto_paused"] = False
-        STATE["fail_count"] = 0
-        STATE["probe_fail"] = 0
-        now = time.time()
-        STATE["last_screenshot"] = now
-        STATE["last_auto_rejoin"] = now
-        touch_heartbeat()
-        add_history("Resume", f"โดย {interaction.user.name}")
-        log("เดินระบบต่อ", GREEN, force_redraw=True)
+        changed = _apply_resume_state(f"โดย {interaction.user.name}")
+        status_txt = "▶️ เดินระบบต่อแล้ว" if changed else "⚠️ ระบบกำลังทำงานอยู่แล้ว"
         await interaction.response.edit_message(
-            content="🎛️ **แผงควบคุมบอท** · ▶️ เดินระบบต่อแล้ว", view=ActionMenuView())
+            content=f"🎛️ **แผงควบคุมบอท** · {status_txt}", view=ActionMenuView())
         if interaction.channel:
             spawn(send_bot_report(interaction.channel, f"▶️ เดินระบบต่อโดย {interaction.user.name}"))
 
     @discord.ui.button(label="ปิดเกม", emoji="⏹️", style=discord.ButtonStyle.danger, row=0, custom_id="btn_stop")
     async def btn_stop(self, interaction, button):
         async def _do(inter):
-            log("สั่งปิดเกม", YELLOW)
+            log("สั่งปิดเกมและพักบอทชั่วคราว", YELLOW, force_redraw=True)
+            _apply_pause_state(f"อัตโนมัติหลังสั่งปิดเกมโดย {inter.user.name}")
             await aroot(f"am force-stop {PACKAGE_NAME}")
             add_history("Stop Game", f"โดย {inter.user.name}")
-            return "🛑 ปิดแอปแล้ว"
+            if inter.channel:
+                spawn(send_bot_report(inter.channel, f"🛑 ปิดเกมและพักระบบชั่วคราวโดย {inter.user.name}"))
+            return "🛑 ปิดแอป Roblox และพักการ Rejoin ชั่วคราวแล้ว (กด ▶️ เดินต่อ เมื่อต้องการเปิดใหม่)"
         await interaction.response.send_message(
-            "⚠️ ต้องการปิดเกมจริงหรือไม่? (ถ้าไม่ได้กดพัก บอทอาจ Rejoin ให้เอง)",
+            "⚠️ ต้องการปิดเกมจริงหรือไม่? (ระบบจะพักการ Rejoin อัตโนมัติให้ด้วย)",
             view=ConfirmActionView(_do), ephemeral=True, delete_after=CONFIRM_MSG_TTL)
 
     @discord.ui.button(label="เปลี่ยนแมพ", emoji="🗺️", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_map")
@@ -3585,12 +3517,15 @@ class ActionMenuView(discord.ui.View):
     async def btn_nuke_roblox_chrome(self, interaction, button):
         async def _do(inter):
             audit(inter, "nuke_roblox_and_chrome")
+            _apply_pause_state(f"อัตโนมัติหลังสั่งล้าง Roblox & Chrome โดย {inter.user.name}")
             log("💣 บังคับถอน Roblox + ลบข้อมูล Roblox และ Google Chrome", RED, force_redraw=True)
             ok, raw = await asyncio.to_thread(force_uninstall_and_wipe_roblox_and_chrome)
             add_history(
                 "Uninstall & Wipe Roblox + Chrome",
                 f"โดย {inter.user.name} ({'สำเร็จ' if ok else 'ไม่ครบ'})",
             )
+            if inter.channel:
+                spawn(send_bot_report(inter.channel, f"💣 ล้าง Roblox & Chrome และพักบอทชั่วคราวโดย {inter.user.name}"))
             if not ok:
                 return f"❌ ดำเนินการไม่สำเร็จ: `{(raw or 'ไม่มีผลลัพธ์')[:200]}`"
             uninstalled = "UNINSTALLED_OK" in raw
@@ -3598,7 +3533,8 @@ class ActionMenuView(discord.ui.View):
                 f"💣 **ดำเนินการเสร็จสิ้น** ({'ถอน Roblox แล้ว' if uninstalled else 'ตรวจพบไฟล์/แพ็กเกจ Roblox คงเหลือ'})\n"
                 f"• บังคับถอนการติดตั้ง Roblox (`{PACKAGE_NAME}`)\n"
                 f"• ลบข้อมูลและ Log ของ Roblox ทั้งหมด\n"
-                f"• ลบข้อมูลของ Google Chrome (`{CHROME_PACKAGE_NAME}`)"
+                f"• ลบข้อมูลของ Google Chrome (`{CHROME_PACKAGE_NAME}`)\n"
+                f"• ⏸️ พักระบบ Rejoin อัตโนมัติแล้ว (ลง APK ใหม่แล้วกด ▶️ เดินต่อ ได้เลย)"
             )
 
         await interaction.response.send_message(
@@ -3611,6 +3547,10 @@ class ActionMenuView(discord.ui.View):
 class ControlView(discord.ui.View):
     def __init__(self, sync_buttons: bool = True):
         super().__init__(timeout=None)
+        if sync_buttons:
+            is_paused = bool(STATE.get("paused", False))
+            self.btn_outer_pause.disabled = is_paused
+            self.btn_outer_resume.disabled = not is_paused
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if is_authorized(interaction.user.id):
@@ -3630,6 +3570,20 @@ class ControlView(discord.ui.View):
         await interaction.response.defer()
         add_history("Get Stats", f"โดย {interaction.user.name}: {get_status_text()}")
         await send_bot_report(interaction.channel, "ตรวจสอบสถานะจากปุ่มกด", True)
+
+    @discord.ui.button(label="พัก", emoji="⏸️", style=discord.ButtonStyle.secondary, row=0, custom_id="dash_btn_pause")
+    async def btn_outer_pause(self, interaction, button):
+        await interaction.response.defer()
+        changed = _apply_pause_state(f"โดย {interaction.user.name}")
+        note = f"⏸️ หยุดพักระบบโดย {interaction.user.name}" if changed else "⏸️ ระบบหยุดพักอยู่แล้ว"
+        await send_bot_report(interaction.channel, note)
+
+    @discord.ui.button(label="เดินต่อ", emoji="▶️", style=discord.ButtonStyle.success, row=0, custom_id="dash_btn_resume")
+    async def btn_outer_resume(self, interaction, button):
+        await interaction.response.defer()
+        changed = _apply_resume_state(f"โดย {interaction.user.name}")
+        note = f"▶️ เดินระบบต่อโดย {interaction.user.name}" if changed else "▶️ ระบบกำลังทำงานอยู่แล้ว"
+        await send_bot_report(interaction.channel, note)
 
     @discord.ui.button(label="เมนูควบคุม", emoji="🎛️", style=discord.ButtonStyle.secondary, row=0, custom_id="btn_menu")
     async def btn_menu(self, interaction, button):
@@ -3786,10 +3740,22 @@ class Monitor:
         _NET_CACHE_UNTIL[0] = 0.0
 
     def get_channel(self):
-        return self.bot.get_channel(self.channel_id) if self.bot else None
+        if not self.bot:
+            return None
+        ch = self.bot.get_channel(self.channel_id)
+        return ch if ch is not None else getattr(self, "_cached_channel", None)
 
-    async def say(self, text, **kwargs):
-        return await discord_send_text(self.get_channel(), text, **kwargs)
+    async def resolve_channel(self):
+        ch = self.get_channel()
+        if ch is not None or not self.bot or not self.channel_id:
+            return ch
+        try:
+            ch = await self.bot.fetch_channel(self.channel_id)
+            self._cached_channel = ch
+            return ch
+        except Exception as e:
+            logger.warning("ดึงข้อมูล Channel (%s) ไม่สำเร็จ: %r", self.channel_id, e)
+            return None
 
     async def hb_sleep(self, seconds):
         end = time.time() + seconds
@@ -4062,6 +4028,8 @@ class Monitor:
         await self.refresh_discord_presence()
 
     async def _discord_dashboard_refresh_body(self):
+        if self.discord_dashboard_refresh.current_loop == 0:
+            return
         if self.use_discord:
             channel = self.get_channel()
             if channel is not None:
@@ -4069,24 +4037,28 @@ class Monitor:
 
     async def start_services(self, channel):
         touch_heartbeat()
-        if not self.game_monitor_loop.is_running():
-            self.game_monitor_loop.start()
-        if not self.bot_watchdog.is_running():
-            self.bot_watchdog.start()
         if not self.dash_refresh.is_running():
             self.dash_refresh.start()
         if not self.presence_refresh.is_running():
             self.presence_refresh.start()
-        if self.use_discord and not self.discord_dashboard_refresh.is_running():
-            self.discord_dashboard_refresh.start()
 
+        # ตรวจจอ 800dp และเช็คสถานะเกมรอบแรกให้เสร็จก่อนเริ่ม game_monitor_loop ป้องกันการสั่ง Rejoin ชนกัน 2 รอบ
         _, dpi_changed = await ensure_display_800dp_async(self.cfg, DEFAULT_TARGET_SW_DP)
         init_probe = await abatch_root(_build_health_commands(self.cfg, False), timeout=15)
+        touch_heartbeat()
         fg_ok, _ = _is_roblox_foreground(init_probe)
         if dpi_changed or not init_probe.get("pidof", "").strip() or not fg_ok:
             reason_init = "ปรับจอ 800dp แล้วเข้าแมพใหม่" if dpi_changed else "เริ่มระบบครั้งแรก"
             log("เปิดเกมเข้าแมพครั้งแรก...", CYAN, force_redraw=True)
             spawn(do_rejoin(channel, "✅ เข้าแมพครั้งแรกเรียบร้อย", reason_init, force=True))
+            await asyncio.sleep(0.2)
+
+        if not self.game_monitor_loop.is_running():
+            self.game_monitor_loop.start()
+        if not self.bot_watchdog.is_running():
+            self.bot_watchdog.start()
+        if self.use_discord and not self.discord_dashboard_refresh.is_running():
+            self.discord_dashboard_refresh.start()
 
     def _register_events(self):
         bot = self.bot
@@ -4115,7 +4087,7 @@ class Monitor:
             _loop_lock(STATE, "lock")
             bot.add_view(ControlView(sync_buttons=False))
 
-            channel = monitor.get_channel()
+            channel = await monitor.resolve_channel()
             if channel:
                 # ลบ Dashboard เก่าและแจ้งเตือนค้างทั้งหมดของบอทตัวนี้ก่อนส่งอันใหม่ล่าสุด
                 await cleanup_previous_bot_messages(channel, bot.user.id)
@@ -4178,43 +4150,39 @@ class Monitor:
         async def slash_pause(interaction: discord.Interaction):
             if not await _slash_auth(interaction):
                 return
-            STATE["paused"] = True
-            STATE["auto_paused"] = False
-            add_history("Pause (/)", f"โดย {interaction.user.name}")
-            log("⏸️ หยุดพักระบบ (/pause)", YELLOW, force_redraw=True)
+            _apply_pause_state(f"/pause โดย {interaction.user.name}")
             await interaction.response.send_message("⏸️ Pause แล้ว!", ephemeral=True, delete_after=MSG_TTL)
             ch = monitor.get_channel() or interaction.channel
             if ch:
-                spawn(send_bot_report(ch, "⏸️ หยุดพักจาก /pause"))
+                spawn(send_bot_report(ch, f"⏸️ หยุดพักจาก /pause โดย {interaction.user.name}"))
 
         @bot.tree.command(name="resume", description="เดินระบบเฝ้าจอและ Auto Rejoin ต่อ")
         async def slash_resume(interaction: discord.Interaction):
             if not await _slash_auth(interaction):
                 return
-            STATE["paused"] = False
-            STATE["auto_paused"] = False
-            STATE["fail_count"] = 0
-            STATE["probe_fail"] = 0
-            now = time.time()
-            STATE["last_screenshot"] = now
-            STATE["last_auto_rejoin"] = now
-            touch_heartbeat()
-            add_history("Resume (/)", f"โดย {interaction.user.name}")
-            log("▶️ เดินระบบต่อ (/resume)", GREEN, force_redraw=True)
+            _apply_resume_state(f"/resume โดย {interaction.user.name}")
             await interaction.response.send_message("▶️ Resume แล้ว!", ephemeral=True, delete_after=MSG_TTL)
             ch = monitor.get_channel() or interaction.channel
             if ch:
-                spawn(send_bot_report(ch, "▶️ เดินระบบต่อจาก /resume"))
+                spawn(send_bot_report(ch, f"▶️ เดินระบบต่อจาก /resume โดย {interaction.user.name}"))
 
-        @bot.tree.command(name="stop", description="สั่งปิดแอป Roblox ทันที")
+        @bot.tree.command(name="stop", description="สั่งปิดแอป Roblox และพักบอทชั่วคราว")
         async def slash_stop(interaction: discord.Interaction):
             if not await _slash_auth(interaction):
                 return
             await interaction.response.defer(ephemeral=True)
-            log("🛑 สั่งปิดเกม (/stop)", YELLOW, force_redraw=True)
+            _apply_pause_state(f"อัตโนมัติจาก /stop โดย {interaction.user.name}")
+            log("🛑 สั่งปิดเกมและพักบอท (/stop)", YELLOW, force_redraw=True)
             await aroot(f"am force-stop {PACKAGE_NAME}")
             add_history("Stop Game (/)", f"โดย {interaction.user.name}")
-            await _followup_send_ttl(interaction, "🛑 ปิดแอป Roblox แล้ว", ephemeral=True)
+            ch = monitor.get_channel() or interaction.channel
+            if ch:
+                spawn(send_bot_report(ch, f"🛑 ปิดเกมและพักระบบจาก /stop โดย {interaction.user.name}"))
+            await _followup_send_ttl(
+                interaction,
+                "🛑 ปิดแอป Roblox และพักการ Rejoin ชั่วคราวแล้ว (กด ▶️ เดินต่อ เมื่อต้องการเปิดใหม่)",
+                ephemeral=True,
+            )
 
         @bot.tree.command(name="update", description="อัปเดตบอทจาก GitHub และรีสตาร์ตตัวเองทันที")
         async def slash_update(interaction: discord.Interaction):
@@ -4659,7 +4627,7 @@ def kill_stale_boot_processes():
     except Exception:
         pass
 
-    # 2. ตรวจและหยุดโปรเซสจากไฟล์ล็อก ~/.rb_lock
+    # 2. ตรวจและหยุดโปรเซสจากไฟล์ล็อก ~/.rb_lock (เช็ค cmdline ก่อนฆ่า ป้องกันกรณี PID วนซ้ำกับโปรเซสอื่น)
     try:
         if os.path.isfile(LOCK_FILE):
             with open(LOCK_FILE, "r", encoding="utf-8") as f:
@@ -4667,13 +4635,22 @@ def kill_stale_boot_processes():
             if raw_pid.isdigit():
                 pid = int(raw_pid)
                 if pid != my_pid:
+                    is_bot_proc = False
                     try:
-                        os.kill(pid, signal.SIGKILL)
-                        killed.append(f"โปรเซสบอทเดิม (PID {pid})")
-                    except ProcessLookupError:
-                        pass
+                        with open(f"/proc/{pid}/cmdline", "rb") as cf:
+                            cmdline = cf.read().decode("utf-8", errors="ignore").lower()
+                        script_base = os.path.basename(_bot_script_path()).lower()
+                        is_bot_proc = ("python" in cmdline and (
+                            script_base in cmdline or "--service" in cmdline or "--autostart" in cmdline
+                        ))
                     except OSError:
-                        pass
+                        is_bot_proc = False
+                    if is_bot_proc:
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                            killed.append(f"โปรเซสบอทเดิม (PID {pid})")
+                        except OSError:
+                            pass
     except OSError:
         pass
 
