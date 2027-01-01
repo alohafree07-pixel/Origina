@@ -20,6 +20,8 @@ import traceback
 import unicodedata
 import signal
 import fcntl
+import select
+import atexit
 import urllib.error
 import urllib.request
 from html import unescape as html_unescape
@@ -149,7 +151,7 @@ REJOIN_HARD_TIMEOUT_EXTRA = 150
 FATAL_CONFIRM = 3
 FATAL_RETRY_SECONDS = 1800
 KEY_PANEL_CONFIRM = 2
-BOT_VERSION = "2.5.1"
+BOT_VERSION = "2.6.0"
 MSG_TTL = 60  # ทุกข้อความที่บอทส่งจะถูกลบอัตโนมัติภายใน 60 วินาที
 CONFIRM_MSG_TTL = 180  # ข้อความยืนยันปุ่มอันตรายให้เวลาอ่านและรันคำสั่งนานขึ้น
 DEFAULT_TARGET_SW_DP = 800  # ค่า Smallest Width (dp) สำหรับ 1-Click Setting
@@ -221,6 +223,8 @@ DEFAULT_CONFIG = {
     "phone_freeze_max_reboots": 2,
     "auto_update": True,
     "auto_800dp": True,
+    "lua_hb_enabled": True,
+    "lua_hb_stale_seconds": 45,
 }
 
 def cfg_get(cfg, key):
@@ -267,6 +271,11 @@ STATE = {
     "phone_alert_at": 0.0,
     "cap_fail": 0,
     "phone_pass_streak": 0,
+    "lua_hb_active": False,
+    "lua_hb_last_ts": 0.0,
+    "lua_hb_fps": 0,
+    "lua_hb_user": "",
+    "lua_hb_place": "",
 }
 BG_TASKS = set()
 REJOIN_HISTORY = []
@@ -659,6 +668,11 @@ def print_bot_dashboard():
         dc_dot = dot("dim")
         dc_txt = f"{C_DIM}Discord{RESET}"
     key_dot = dot("warn" if STATE.get("key_active") else "ok")
+    hb_on = bool(cfg_get(CFG, "lua_hb_enabled"))
+    hb_active = bool(STATE.get("lua_hb_active"))
+    hb_dot = dot("ok" if hb_active else ("dim" if not hb_on else "warn"))
+    hb_fps = STATE.get("lua_hb_fps", 0)
+    hb_txt = f"Lua ({hb_fps}fps)" if (hb_active and hb_fps > 0) else ("Lua" if hb_on else f"{C_DIM}Lua{RESET}")
 
     mode_v = (f"{C_OK}Discord Bot{RESET}" if use_dc
               else f"{C_WARN}Local {C_DIM}(ไม่ใช้ Discord){RESET}")
@@ -684,7 +698,7 @@ def print_bot_dashboard():
         b_row(kv("จอนิ่ง", bar(frozen, frozen_need))),
         b_row(kv("CPU นิ่ง", bar(hang, hang_need) if hang_need > 0 else f"{C_DIM}ปิดใช้งาน{RESET}")),
         b_row(kv("เครื่องค้าง", pf_v)),
-        b_row(f"{net_dot} เน็ต    {dc_dot} {dc_txt}    {key_dot} Key"),
+        b_row(f"{net_dot} เน็ต   {dc_dot} {dc_txt}   {key_dot} Key   {hb_dot} {hb_txt}"),
         b_sep("กิจกรรมล่าสุด"),
     ]
     if recent:
@@ -861,7 +875,7 @@ def _kill_group(proc):
         except Exception:
             pass
 
-def _su_exec(cmd, timeout, want_stderr=False):
+def _su_exec_oneshot(cmd, timeout, want_stderr=False):
     proc = subprocess.Popen(
         ["su", "-c", cmd],
         stdin=subprocess.DEVNULL,
@@ -889,15 +903,121 @@ def _su_exec(cmd, timeout, want_stderr=False):
         raise
     return proc.returncode, out or b"", err or b""
 
-def batch_root(commands_map: dict, timeout=ROOT_TIMEOUT_DEFAULT) -> dict:
+
+class PersistentRootShell:
+    """เปิดโปรเซส su ค้างไว้ตัวเดียวตลอดการทำงาน ลดภาระการ fork su ซ้ำๆ กว่า 99%"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = None
+
+    def _ensure_open(self):
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        self.close()
+        self.proc = subprocess.Popen(
+            ["su"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            bufsize=0,
+        )
+
+    def close(self):
+        p, self.proc = self.proc, None
+        if p is None:
+            return
+        for pipe in (p.stdin, p.stdout, p.stderr):
+            if pipe:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+        _kill_group(p)
+        try:
+            p.wait(timeout=1)
+        except Exception:
+            pass
+
+    def execute(self, cmd: str, timeout: float):
+        tok = os.urandom(12).hex()
+        b_mark = f"<<<RBB:{tok}>>>\n".encode("ascii")
+        e_prefix = f"<<<RBE:{tok}:".encode("ascii")
+        payload = (
+            f'printf "<<<RBB:{tok}>>>\\n"\n'
+            f'{cmd}\n'
+            f'__rb_rc=$?\n'
+            f'printf "\\n<<<RBE:{tok}:%d>>>\\n" "$__rb_rc"\n'
+        ).encode("utf-8")
+
+        self._ensure_open()
+        fd_out = self.proc.stdout.fileno()
+        self.proc.stdin.write(payload)
+        self.proc.stdin.flush()
+
+        buf = bytearray()
+        deadline = time.monotonic() + max(0.5, float(timeout))
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                self.close()
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            rlist, _, _ = select.select([fd_out], [], [], min(0.4, rem))
+            if not rlist:
+                if self.proc is None or self.proc.poll() is not None:
+                    self.close()
+                    raise RuntimeError("Persistent su exited")
+                continue
+            chunk = os.read(fd_out, 65536)
+            if not chunk:
+                self.close()
+                raise RuntimeError("Persistent su EOF")
+            buf.extend(chunk)
+            e_idx = buf.rfind(e_prefix)
+            if e_idx != -1:
+                e_prefix_end = e_idx + len(e_prefix)
+                end_tail = buf.find(b">>>\n", e_prefix_end)
+                if end_tail != -1:
+                    b_idx = buf.find(b_mark)
+                    body_start = (b_idx + len(b_mark)) if b_idx != -1 else 0
+                    body_end = e_idx - 1 if (e_idx > body_start and buf[e_idx - 1] == 10) else e_idx
+                    rc_raw = bytes(buf[e_prefix_end:end_tail]).decode("ascii", errors="ignore").strip()
+                    rc = int(rc_raw) if rc_raw.lstrip("-").isdigit() else 0
+                    return rc, bytes(buf[body_start:body_end]), b""
+
+
+_ROOT_SHELL = PersistentRootShell()
+atexit.register(_ROOT_SHELL.close)
+
+
+def _su_exec(cmd, timeout, want_stderr=False):
+    if want_stderr:
+        return _su_exec_oneshot(cmd, timeout, want_stderr=True)
+    acquired = _ROOT_SHELL.lock.acquire(timeout=1.5)
+    if not acquired:
+        return _su_exec_oneshot(cmd, timeout, want_stderr=False)
+    try:
+        try:
+            return _ROOT_SHELL.execute(cmd, timeout)
+        except subprocess.TimeoutExpired:
+            raise
+        except Exception:
+            _ROOT_SHELL.close()
+    finally:
+        _ROOT_SHELL.lock.release()
+    return _su_exec_oneshot(cmd, timeout, want_stderr=False)
+
+
+def batch_root(commands_map: dict, timeout=ROOT_TIMEOUT_DEFAULT, preamble: str = "") -> dict:
     if not commands_map:
         return {}
-    parts = []
+    parts = [preamble] if preamble else []
     for key, cmd in commands_map.items():
         parts.append(f'echo "<<B:{key}>>"')
         parts.append(cmd)
         parts.append(f'echo "<<E:{key}>>"')
-    script = " ; ".join(parts)
+    script = "\n".join(parts)
     try:
         _, out, _ = _su_exec(script, timeout)
         output = out.decode("utf-8", errors="replace")
@@ -922,9 +1042,9 @@ async def _run_pool(fn, *args, hard_timeout, pool=None):
     return await asyncio.wait_for(
         loop.run_in_executor(pool or ROOT_POOL, lambda: fn(*args)), timeout=hard_timeout)
 
-async def abatch_root(commands_map: dict, timeout=ROOT_TIMEOUT_DEFAULT) -> dict:
+async def abatch_root(commands_map: dict, timeout=ROOT_TIMEOUT_DEFAULT, preamble: str = "") -> dict:
     try:
-        return await _run_pool(batch_root, commands_map, timeout, hard_timeout=timeout + 10)
+        return await _run_pool(batch_root, commands_map, timeout, preamble, hard_timeout=timeout + 10)
     except Exception as e:
         logger.warning(f"abatch_root เกินเวลา/ผิดพลาด: {e!r}")
         return {k: "" for k in commands_map}
@@ -1459,9 +1579,11 @@ def get_discord_embed(is_paused, info=None):
     place_label = format_map_label(info.get('place', '-') or '-')
     last_v = _rel_ts(info.get("last_ts")) or "`ยังไม่เคย`"
     next_v = _rel_ts(info.get("next_ts")) or f"`{info.get('auto', '-') or '-'}`"
+    fps_str = f" · ⚡ `{STATE['lua_hb_fps']} FPS`" if (STATE.get("lua_hb_active") and STATE.get("lua_hb_fps", 0) > 0) else ""
+    user_str = f" · 👤 `{STATE['lua_hb_user']}`" if (STATE.get("lua_hb_active") and STATE.get("lua_hb_user")) else ""
     embed.add_field(
         name="🎮 เกม & รีจอย",
-        value=(f"แมพ `{place_label}` · รีจอย `{info.get('rejoin', 0)}` ครั้ง\n"
+        value=(f"แมพ `{place_label}` · รีจอย `{info.get('rejoin', 0)}` ครั้ง{fps_str}{user_str}\n"
                f"ล่าสุด {last_v} · รอบถัดไป {next_v}"),
         inline=False,
     )
@@ -1481,8 +1603,10 @@ async def join_roblox_async(cfg):
     log("กำลังปิดเกมและเคลียร์ Log...", YELLOW)
     await abatch_root({
         "stop": f"am force-stop {PACKAGE_NAME}",
-        "rmlog": f"rm -f {LOG_GLOB} 2>/dev/null",
+        "rmlog": f"rm -f {LOG_GLOB} {LUA_HB_GLOB} 2>/dev/null",
     })
+    if cfg_get(cfg, "lua_hb_enabled"):
+        await _run_pool(deploy_lua_heartbeat_sync, cfg, hard_timeout=20)
     await ensure_display_800dp_async(cfg, DEFAULT_TARGET_SW_DP)
     await asyncio.sleep(3)
 
@@ -1540,26 +1664,246 @@ def extract_active_session_logs(raw_log_text):
             last_join_idx = idx
     return "\n".join(lines[last_join_idx:]).lower()
 
+EXECUTOR_ROOT_CANDIDATES = (
+    "/storage/emulated/0/Delta",
+    "/sdcard/Delta",
+    f"/storage/emulated/0/Android/data/{PACKAGE_NAME}/files/Delta",
+    "/storage/emulated/0/Codex",
+    "/storage/emulated/0/Fluxus",
+    "/storage/emulated/0/Arceus X",
+    "/storage/emulated/0/Cryptic",
+    "/storage/emulated/0/Hydrogen",
+    "/storage/emulated/0/VegaX",
+)
+LUA_HB_SCRIPT_NAME = "rbbot_heartbeat.lua"
+LUA_HB_FILE_NAME = "rbbot_hb.json"
+LUA_HB_GLOB = (
+    f"/storage/emulated/0/*/workspace/{LUA_HB_FILE_NAME} "
+    f"/sdcard/*/workspace/{LUA_HB_FILE_NAME} "
+    f"/storage/emulated/0/Android/data/{PACKAGE_NAME}/files/*/workspace/{LUA_HB_FILE_NAME} "
+    f"/sdcard/Android/data/{PACKAGE_NAME}/files/*/workspace/{LUA_HB_FILE_NAME}"
+)
+
+LUA_HEARTBEAT_SOURCE = """-- rbbot_heartbeat v1 (auto-generated by ROBLOX AUTO BOT)
+if getgenv and getgenv().__RBBOT_HB_RUNNING then return end
+if getgenv then getgenv().__RBBOT_HB_RUNNING = true end
+if type(writefile) ~= "function" then return end
+
+task.spawn(function()
+    local HttpService = game:GetService("HttpService")
+    local Players = game:GetService("Players")
+    local RunService = game:GetService("RunService")
+    local GuiService = game:GetService("GuiService")
+
+    local fps = 60
+    local frames = 0
+    local lastClock = os.clock()
+    RunService.Heartbeat:Connect(function()
+        frames = frames + 1
+        local now = os.clock()
+        if now - lastClock >= 1 then
+            fps = math.floor(frames / (now - lastClock) + 0.5)
+            frames = 0
+            lastClock = now
+        end
+    end)
+
+    while true do
+        pcall(function()
+            local lp = Players.LocalPlayer
+            local errCode = 0
+            pcall(function()
+                errCode = GuiService:GetErrorCode().Value
+            end)
+            local data = HttpService:JSONEncode({
+                ts = os.time(),
+                place_id = tostring(game.PlaceId or 0),
+                job_id = tostring(game.JobId or ""),
+                user = lp and tostring(lp.Name) or "",
+                fps = fps,
+                err_code = errCode
+            })
+            writefile("rbbot_hb.json", data)
+        end)
+        task.wait(5)
+    end
+end)
+"""
+
+def deploy_lua_heartbeat_sync(cfg=None):
+    """ติดตั้งสคริปต์ rbbot_heartbeat.lua ลงในโฟลเดอร์ autoexec ของตัวรัน (เช่น Delta) โดยอัตโนมัติ"""
+    use_cfg = cfg if cfg is not None else CFG
+    if not cfg_get(use_cfg, "lua_hb_enabled"):
+        return []
+    quoted_roots = " ".join(shlex.quote(p) for p in EXECUTOR_ROOT_CANDIDATES)
+    find_script = (
+        f"FOUND=''; "
+        f"for D in {quoted_roots}; do "
+        f"  if [ -d \"$D\" ]; then "
+        f"    REAL=$(cd \"$D\" 2>/dev/null && pwd -P || echo \"$D\"); "
+        f"    echo \"$REAL\"; FOUND=1; "
+        f"  fi; "
+        f"done; "
+        f"if [ -z \"$FOUND\" ] && [ -d /storage/emulated/0 ]; then "
+        f"  mkdir -p /storage/emulated/0/Delta/autoexec /storage/emulated/0/Delta/workspace 2>/dev/null && echo /storage/emulated/0/Delta; "
+        f"fi"
+    )
+    out = run_root_text(find_script, timeout=10)
+    roots = []
+    for ln in out.splitlines():
+        ln = ln.strip()
+        if ln and ln not in roots:
+            roots.append(ln)
+    if not roots:
+        return []
+
+    write_cmds = []
+    for r in roots:
+        ae = shlex.quote(os.path.join(r, "autoexec"))
+        ws = shlex.quote(os.path.join(r, "workspace"))
+        target = shlex.quote(os.path.join(r, "autoexec", LUA_HB_SCRIPT_NAME))
+        write_cmds.append(
+            f"mkdir -p {ae} {ws} 2>/dev/null\n"
+            f"cat << 'EOF_RBBOT_LUA' > {target}\n{LUA_HEARTBEAT_SOURCE}EOF_RBBOT_LUA\n"
+            f"chmod 666 {target} 2>/dev/null || true"
+        )
+    run_root_text("\n".join(write_cmds), timeout=15)
+    return roots
+
+def parse_lua_heartbeat(probe):
+    """แปลผลข้อมูล Real-time จากไฟล์ rbbot_hb.json ที่สคริปต์ Lua ในเกมเขียนส่งออกมา"""
+    raw = probe.get("lua_hb", "").strip()
+    if not raw:
+        return None
+    lines = raw.splitlines()
+    if not lines:
+        return None
+    try:
+        file_age = int(lines[0].strip())
+    except ValueError:
+        file_age = None
+    body = "\n".join(lines[1:]).strip()
+    if not body:
+        return None
+    try:
+        data = json.loads(body)
+        if not isinstance(data, dict):
+            return None
+    except Exception:
+        return None
+    now = time.time()
+    try:
+        lua_ts = float(data.get("ts", 0) or 0)
+    except (TypeError, ValueError):
+        lua_ts = 0.0
+    age = file_age if file_age is not None else (max(0, int(now - lua_ts)) if lua_ts > 0 else 999999)
+    try:
+        err_code = int(data.get("err_code", 0) or 0)
+    except (TypeError, ValueError):
+        err_code = 0
+    try:
+        fps = int(data.get("fps", 0) or 0)
+    except (TypeError, ValueError):
+        fps = 0
+    return {
+        "age": max(0, age),
+        "ts": lua_ts,
+        "place_id": str(data.get("place_id", "") or ""),
+        "job_id": str(data.get("job_id", "") or ""),
+        "user": str(data.get("user", "") or ""),
+        "fps": fps,
+        "err_code": err_code,
+    }
+
+_LUA_ERR_MAP = {
+    264: "ตรวจพบคนเข้าไอดีซ้อน! (Lua Error 264)",
+    267: "ถูกเตะออกจากแมพ (Lua Error 267 Kick)",
+    268: "ระบบความปลอดภัยเตะออกจากเซิร์ฟเวอร์ (Lua Error 268)",
+    272: "ถูกตัดการเชื่อมต่อเนื่องจากโค้ดผิดปกติ (Lua Error 272)",
+    273: "ตรวจพบคนเข้าไอดีซ้อน! (Lua Error 273)",
+    277: "เน็ตหลุดหรือเซิร์ฟเวอร์ตัดการเชื่อมต่อ (Lua Error 277)",
+    278: "ยืนนิ่งเกิน 20 นาที (Lua Error 278 AFK)",
+    279: "เชื่อมต่อเซิร์ฟเวอร์แมพไม่สำเร็จ (Lua Error 279)",
+    524: "ไม่มีสิทธิ์เข้าเซิร์ฟเวอร์ VIP นี้ (Lua Error 524)",
+    529: "เซิร์ฟเวอร์ Roblox ขัดข้องชั่วคราว (Lua Error 529)",
+}
+
+def update_and_check_lua_heartbeat(cfg, probe, in_grace=False):
+    """อัปเดตสถานะ STATE จาก Lua Heartbeat และคืนค่า (healthy_or_none, reason)"""
+    if not cfg_get(cfg, "lua_hb_enabled"):
+        STATE["lua_hb_active"] = False
+        return None, ""
+    hb = parse_lua_heartbeat(probe)
+    stale_sec = max(25, int(cfg_get(cfg, "lua_hb_stale_seconds")))
+    game_start = STATE.get("game_start_time", 0.0)
+
+    if hb is not None:
+        # ข้ามไฟล์เก่าที่อาจค้างมาก่อนเริ่มรอบเกมปัจจุบัน
+        if hb["ts"] > 0 and game_start > 0 and hb["ts"] < (game_start - 15):
+            return None, ""
+        err = hb["err_code"]
+        if err != 0:
+            msg = _LUA_ERR_MAP.get(err, f"ตรวจพบการหลุดออกจากเกมแบบ Real-time (Lua Error Code: {err})")
+            return False, msg
+        if hb["age"] <= stale_sec:
+            if not STATE.get("lua_hb_active"):
+                log(f"🟢 เชื่อมต่อ Lua Heartbeat สำเร็จ ({hb['user'] or 'In-Game'} · {hb['fps']} FPS)", GREEN)
+            STATE["lua_hb_active"] = True
+            STATE["lua_hb_last_ts"] = time.time()
+            STATE["lua_hb_fps"] = hb["fps"]
+            STATE["lua_hb_user"] = hb["user"]
+            STATE["lua_hb_place"] = hb["place_id"]
+            if not in_grace and hb["place_id"] in ("0", ""):
+                return False, REASON_LOBBY
+            return True, "ปกติ (Lua Real-time)"
+
+    # หากในรอบเกมนี้เคยรับสัญญาณ Lua Heartbeat ได้แล้ว แต่จู่ๆ หยุดส่งนานเกินกำหนด แปลว่าเกมค้างหรือเด้งออกนอกแมพแน่นอน 100%!
+    if STATE.get("lua_hb_active") and not in_grace:
+        silent_for = int(time.time() - STATE.get("lua_hb_last_ts", 0.0))
+        if silent_for >= stale_sec:
+            STATE["lua_hb_active"] = False
+            return False, f"สัญญาณ Lua Heartbeat ขาดหายไป {silent_for}s (เกมค้างหรือหลุดออกจากแมพ)"
+
+    return None, ""
+
+def _build_health_preamble(cfg):
+    """ยุบรวมการเรียก dumpsys window, pidof, ls -t และ /proc/stat ให้รันเพียงครั้งเดียวต่อรอบ"""
+    return "\n".join([
+        "_NOW=$(date +%s)",
+        f"_PIDS=$(pidof {PACKAGE_NAME} 2>/dev/null || true)",
+        "_P=${_PIDS%% *}",
+        '_STAT=""; [ -n "$_P" ] && _STAT=$(cat "/proc/$_P/stat" 2>/dev/null || true)',
+        '_AFTER=${_STAT#*) }',
+        f'_WIN=$({_t(5, "dumpsys window")} 2>/dev/null || true)',
+        f'_LATEST=$(ls -t {LOG_GLOB} 2>/dev/null | head -n 1)',
+        f'_HB_FILE=$(ls -t {LUA_HB_GLOB} 2>/dev/null | head -n 1)',
+    ])
+
 def _build_health_commands(cfg, want_ui):
     tail_n = max(800, int(cfg_get(cfg, "log_tail_lines")))
-    log_expr = f'LATEST=$(ls -t {LOG_GLOB} 2>/dev/null | head -n 1)'
     cmds = {
         "alive": "echo 1",
-        "pidof": f"pidof {PACKAGE_NAME} || true",
-        "focus": _t(5, "dumpsys window") + " | grep -E 'mCurrentFocus|mFocusedApp|mFocusedWindow|mTopFullscreenOpaqueWindowState|imeLayeringTarget|imeInputTarget' | head -n 25 || true",
+        "pidof": 'echo "$_PIDS"',
+        "focus": "printf '%s\\n' \"$_WIN\" | grep -E 'mCurrentFocus|mFocusedApp|mFocusedWindow|mTopFullscreenOpaqueWindowState|imeLayeringTarget|imeInputTarget' | head -n 25 || true",
         "activity": _t(5, "dumpsys activity activities") + " | grep -E 'mResumedActivity|topResumedActivity|ResumedActivity|mFocusedApp|FocusedActivity' | head -n 15 || true",
-        "win_visible": (_t(4, f"dumpsys window | grep -B 2 -A 14 '{PACKAGE_NAME}'")
-                        + " | grep -E 'Window #|mViewVisibility|isOnScreen|isVisible' | head -n 30 || true"),
+        "win_visible": f"printf '%s\\n' \"$_WIN\" | grep -B 2 -A 14 '{PACKAGE_NAME}' | grep -E 'Window #|mViewVisibility|isOnScreen|isVisible' | head -n 30 || true",
         "wake": _t(3, "dumpsys power") + " | grep -m1 mWakefulness= || true",
-        "log_tail": f'{log_expr}; if [ -n "$LATEST" ]; then tail -n {tail_n} "$LATEST"; fi',
-        "log_age": f'{log_expr}; if [ -n "$LATEST" ]; then NOW=$(date +%s); MT=$(stat -c %Y "$LATEST" 2>/dev/null || date -r "$LATEST" +%s 2>/dev/null); if [ -n "$MT" ]; then echo $((NOW-MT)); fi; fi',
-        "cpu": f"P=$(pidof {PACKAGE_NAME} | cut -d' ' -f1); [ -n \"$P\" ] && cut -d' ' -f14,15 /proc/$P/stat || true",
-        "proc_state": f"P=$(pidof {PACKAGE_NAME} | cut -d' ' -f1); [ -n \"$P\" ] && cut -d' ' -f3 /proc/$P/stat || true",
-        "oom_adj": f"P=$(pidof {PACKAGE_NAME} | cut -d' ' -f1); [ -n \"$P\" ] && cat /proc/$P/oom_score_adj 2>/dev/null || true",
+        "log_tail": f'if [ -n "$_LATEST" ]; then tail -n {tail_n} "$_LATEST"; fi',
+        "log_age": 'if [ -n "$_LATEST" ]; then MT=$(stat -c %Y "$_LATEST" 2>/dev/null || date -r "$_LATEST" +%s 2>/dev/null); [ -n "$MT" ] && echo $((_NOW-MT)); fi',
+        "cpu": 'if [ -n "$_AFTER" ]; then echo "$_AFTER" | cut -d" " -f12,13; fi',
+        "proc_state": 'if [ -n "$_AFTER" ]; then echo "$_AFTER" | cut -d" " -f1; fi',
+        "oom_adj": 'if [ -n "$_P" ]; then cat "/proc/$_P/oom_score_adj" 2>/dev/null || true; fi',
+        "lua_hb": 'if [ -n "$_HB_FILE" ]; then HMT=$(stat -c %Y "$_HB_FILE" 2>/dev/null || echo "$_NOW"); echo $((_NOW-HMT)); head -c 1024 "$_HB_FILE" 2>/dev/null; fi',
     }
     if want_ui:
         cmds["ui_xml"] = f"{_t(8, 'uiautomator dump ' + UI_TMP)} >/dev/null 2>&1; cat {UI_TMP} 2>/dev/null; rm -f {UI_TMP}"
     return cmds
+
+def run_health_probe_batch(cfg, want_ui=False, timeout=20):
+    return batch_root(_build_health_commands(cfg, want_ui), timeout=timeout, preamble=_build_health_preamble(cfg))
+
+async def arun_health_probe_batch(cfg, want_ui=False, timeout=20):
+    return await abatch_root(_build_health_commands(cfg, want_ui), timeout=timeout, preamble=_build_health_preamble(cfg))
 
 def probe_ok(probe):
     return probe.get("alive", "").strip() == "1"
@@ -1622,6 +1966,10 @@ def analyze_probe(cfg, probe):
         return False, REASON_PLAY_STORE
     if "Application Not Responding" in focus:
         return False, "ตัวเกมค้างไม่ตอบสนอง (System ANR)"
+
+    hb_ok, hb_reason = update_and_check_lua_heartbeat(cfg, probe, in_grace=in_grace)
+    if hb_ok is False:
+        return False, hb_reason
 
     active = extract_active_session_logs(probe.get("log_tail", ""))
     if active:
@@ -1727,7 +2075,12 @@ def analyze_stall(cfg, probe):
         if STATE.get("hang_count", 0) >= hang_need:
             return False, REASON_HANG
 
-    if roblox_focused and log_age is not None and log_age >= stale_limit:
+    hb_fresh = bool(
+        STATE.get("lua_hb_active")
+        and (now - STATE.get("lua_hb_last_ts", 0.0)) <= max(25, int(cfg_get(cfg, "lua_hb_stale_seconds")))
+    )
+
+    if not hb_fresh and roblox_focused and log_age is not None and log_age >= stale_limit:
         return False, f"Roblox เงียบ/ค้างนาน {log_age}s (Watchdog)"
 
     if focus_known and not roblox_focused:
@@ -1736,13 +2089,14 @@ def analyze_stall(cfg, probe):
         if STATE["bg_count"] >= 3:
             return False, "Roblox เด้งหลุดไปอยู่เบื้องหลังแต่โปรเซสยังค้างอยู่"
 
-    frozen_need = max(3, int(cfg_get(cfg, "frozen_screen_checks")))
-    if STATE.get("frozen_count", 0) >= frozen_need and (log_age is None or log_age >= 60):
-        return False, "หน้าจอนิ่งสนิทและไม่มี Log ใหม่ (น่าจะหลุด/ค้าง)"
+    if not hb_fresh:
+        frozen_need = max(3, int(cfg_get(cfg, "frozen_screen_checks")))
+        if STATE.get("frozen_count", 0) >= frozen_need and (log_age is None or log_age >= 60):
+            return False, "หน้าจอนิ่งสนิทและไม่มี Log ใหม่ (น่าจะหลุด/ค้าง)"
 
-    hard_need = int(cfg_get(cfg, "frozen_hard_checks"))
-    if hard_need > 0 and STATE.get("frozen_count", 0) >= max(hard_need, frozen_need):
-        return False, "หน้าจอนิ่งสนิทนานเกินไป (Log ยังขยับแต่ภาพไม่เปลี่ยน)"
+        hard_need = int(cfg_get(cfg, "frozen_hard_checks"))
+        if hard_need > 0 and STATE.get("frozen_count", 0) >= max(hard_need, frozen_need):
+            return False, "หน้าจอนิ่งสนิทนานเกินไป (Log ยังขยับแต่ภาพไม่เปลี่ยน)"
 
     return True, "ปกติ"
 
@@ -1821,7 +2175,7 @@ def phone_freeze_test():
     return False, "สั่งดึงแถบแจ้งเตือนแล้วภาพไม่เปลี่ยน (ภาพค้าง)"
 
 def run_health_probe(cfg, want_ui=False):
-    return batch_root(_build_health_commands(cfg, want_ui), timeout=20)
+    return run_health_probe_batch(cfg, want_ui=want_ui, timeout=20)
 
 def analyze_game_health(cfg):
     probe = run_health_probe(cfg, want_ui=True)
@@ -2974,6 +3328,11 @@ async def do_rejoin(channel, done_message, reason="ไม่ระบุสา�
             STATE["key_hits"] = 0
             STATE["key_active"] = False
             STATE["last_key_alert"] = 0.0
+            STATE["lua_hb_active"] = False
+            STATE["lua_hb_last_ts"] = 0.0
+            STATE["lua_hb_fps"] = 0
+            STATE["lua_hb_user"] = ""
+            STATE["lua_hb_place"] = ""
             await delete_key_messages()
 
             try:
@@ -3710,6 +4069,10 @@ class Monitor:
     def prepare_environment(self):
         log(f"🤖 ROBLOX AUTO BOT v{BOT_VERSION}", GREEN, force_redraw=True)
         TIMEOUT_BIN[0] = bool(run_root_text("command -v timeout", timeout=10))
+        if cfg_get(self.cfg, "lua_hb_enabled"):
+            roots = deploy_lua_heartbeat_sync(self.cfg)
+            if roots:
+                log(f"🔗 ติดตั้ง Lua Heartbeat Bridge ใน autoexec แล้ว ({len(roots)} โฟลเดอร์)", GREEN)
         if cfg_get(self.cfg, "device_tweaks"):
             run_root_text(
                 "dumpsys deviceidle whitelist +com.termux >/dev/null 2>&1; "
@@ -3744,6 +4107,8 @@ class Monitor:
             "key_msgs": [], "hang_count": 0, "cpu_last": None,
             "phone_freeze_hits": 0, "phone_test_at": 0.0, "phone_alert_at": 0.0, "cap_fail": 0,
             "phone_pass_streak": 0,
+            "lua_hb_active": False, "lua_hb_last_ts": 0.0,
+            "lua_hb_fps": 0, "lua_hb_user": "", "lua_hb_place": "",
             "mode_discord": self.use_discord, "session_start": now,
         })
         reset_dash_state()
@@ -3815,9 +4180,12 @@ class Monitor:
         ui_n = max(1, int(cfg_get(cfg, "ui_check_every_n")))
         screen_n = max(1, int(cfg_get(cfg, "screen_check_every_n")))
         key_on = bool(cfg_get(cfg, "key_alert_enabled"))
-        suspicious = (STATE.get("frozen_count", 0) > 0 or STATE.get("hang_count", 0) > 0
-                      or STATE.get("bg_count", 0) > 0 or STATE.get("key_hits", 0) > 0)
-        want_ui = suspicious or (cycle % ui_n == 0)
+        hb_alive = bool(STATE.get("lua_hb_active"))
+        suspicious = (STATE.get("hang_count", 0) > 0 or STATE.get("bg_count", 0) > 0
+                      or STATE.get("key_hits", 0) > 0
+                      or (not hb_alive and STATE.get("frozen_count", 0) > 0))
+        # เมื่อ Lua Heartbeat ทำงานอยู่แล้ว ไม่ต้องรัน uiautomator dump ตามรอบปกติ ลดภาระเครื่องมหาศาล
+        want_ui = suspicious or ((not hb_alive) and (cycle % ui_n == 0))
         want_screen = (cycle % screen_n == 0) or (key_on and STATE.get("key_hits", 0) > 0)
         return want_ui, want_screen, key_on
 
@@ -3853,7 +4221,7 @@ class Monitor:
 
     async def _confirm_lobby(self):
         await self.hb_sleep(8)
-        p2 = await abatch_root(_build_health_commands(self.cfg, True), timeout=20)
+        p2 = await arun_health_probe_batch(self.cfg, want_ui=True, timeout=20)
         if not probe_ok(p2) or analyze_probe(self.cfg, p2)[1] != REASON_LOBBY:
             log("ไม่ยืนยันอาการหลุดมาหน้าเมนู ข้ามรอบนี้", YELLOW)
             return False
@@ -3862,7 +4230,7 @@ class Monitor:
     async def _handle_fatal(self, channel, reason):
         for _ in range(FATAL_CONFIRM - 1):
             await self.hb_sleep(20)
-            p2 = await abatch_root(_build_health_commands(self.cfg, True), timeout=20)
+            p2 = await arun_health_probe_batch(self.cfg, want_ui=True, timeout=20)
             r2 = analyze_probe(self.cfg, p2)[1] if probe_ok(p2) else None
             if r2 != reason:
                 log("ไม่ยืนยันอาการ 'ต้องอัปเดต' (น่าจะเป็นป๊อปอัปชั่วคราว) ข้ามรอบนี้", YELLOW)
@@ -3933,7 +4301,7 @@ class Monitor:
 
         want_ui, want_screen, key_on = self._plan_checks()
 
-        probe = await abatch_root(_build_health_commands(cfg, want_ui), timeout=20)
+        probe = await arun_health_probe_batch(cfg, want_ui=want_ui, timeout=20)
         touch_heartbeat()
         if not await self._check_probe(probe, channel):
             return
@@ -3947,8 +4315,11 @@ class Monitor:
         healthy, reason, screen_checked, key_screen = await self._screen_step(healthy, reason, want_screen)
 
         if key_on:
-            key_seen = key_screen or key_panel_in_ui(probe.get("ui_xml", ""))
-            await handle_key_panel(channel, key_seen, can_clear=screen_checked)
+            if STATE.get("lua_hb_active"):
+                await handle_key_panel(channel, False, can_clear=True)
+            else:
+                key_seen = key_screen or key_panel_in_ui(probe.get("ui_xml", ""))
+                await handle_key_panel(channel, key_seen, can_clear=screen_checked)
             touch_heartbeat()
 
         if await check_phone_freeze(channel, cfg):
@@ -3987,6 +4358,7 @@ class Monitor:
                 h.flush()
             except Exception:
                 pass
+        _ROOT_SHELL.close()
         release_instance_lock()
         os._exit(1)
 
@@ -4047,7 +4419,7 @@ class Monitor:
 
         # ตรวจจอ 800dp และเช็คสถานะเกมรอบแรกให้เสร็จก่อนเริ่ม game_monitor_loop ป้องกันการสั่ง Rejoin ชนกัน 2 รอบ
         _, dpi_changed = await ensure_display_800dp_async(self.cfg, DEFAULT_TARGET_SW_DP)
-        init_probe = await abatch_root(_build_health_commands(self.cfg, False), timeout=15)
+        init_probe = await arun_health_probe_batch(self.cfg, want_ui=False, timeout=15)
         touch_heartbeat()
         fg_ok, _ = _is_roblox_foreground(init_probe)
         if dpi_changed or not init_probe.get("pidof", "").strip() or not fg_ok:
@@ -4593,6 +4965,7 @@ def schedule_self_stop(delay=2):
     asyncio.get_running_loop().call_later(delay, os.kill, os.getpid(), sig)
 
 def _do_self_restart():
+    _ROOT_SHELL.close()
     release_instance_lock()
     args = list(sys.argv)
     if "--service" not in args and "--autostart" not in args:
@@ -4830,39 +5203,65 @@ def menu_s_one_click_setup(cfg=None):
             ui_err(f"ไม่มีตัวเลือก '{c}'")
             time.sleep(1)
 
+def menu_lua_heartbeat(cfg):
+    ui_screen("ระบบ Lua Heartbeat Bridge (autoexec)", "เช็คสถานะในเกมแบบ Real-time แม่นยำ 100% + รองรับโหมดจอดำลดแลค")
+    on = bool(cfg_get(cfg, "lua_hb_enabled"))
+    stale = int(cfg_get(cfg, "lua_hb_stale_seconds"))
+    ui_info(f"สถานะปัจจุบัน: {'เปิดใช้งาน' if on else 'ปิดใช้งาน'} | ตัดว่าค้างเมื่อขาดสัญญาณเกิน {stale} วินาที")
+    v = ask("เปิดใช้งาน Lua Heartbeat คู่กับ autoexec ไหม", " (y/n / Enter = คงเดิม)").lower()
+    if v in ("y", "n"):
+        cfg["lua_hb_enabled"] = (v == "y")
+    s = ask("ตั้งเวลารอสัญญาณขาดหาย (วินาที)", f" [{stale}] (≥25 / Enter = คงเดิม)")
+    if s.isdigit() and int(s) >= 25:
+        cfg["lua_hb_stale_seconds"] = int(s)
+    save_config(cfg)
+    if cfg_get(cfg, "lua_hb_enabled") and has_root():
+        roots = deploy_lua_heartbeat_sync(cfg)
+        if roots:
+            ui_ok(f"ติดตั้งไฟล์ {LUA_HB_SCRIPT_NAME} ลง autoexec เรียบร้อย: {', '.join(roots)}")
+        else:
+            ui_warn("ยังไม่พบโฟลเดอร์ Executor ในเครื่อง (ระบบจะสร้างให้อัตโนมัติก่อนเปิดเกม)")
+    else:
+        ui_ok("บันทึกการตั้งค่าเรียบร้อย")
+    pause_enter()
+
 def menu_tools_more(cfg):
     while True:
         fix_tty()
         sys.stdout.write("\033[2J\033[H")
         pf_on = "เปิดอยู่" if cfg_get(cfg, "phone_freeze_enabled") else "ปิดอยู่"
+        hb_on = "เปิดอยู่" if cfg_get(cfg, "lua_hb_enabled") else "ปิดอยู่"
         rows = [
             b_top("เมนู 6 · เครื่องมือเพิ่มเติม"),
             b_row(""),
             _menu_item("1", "ดูบันทึกการทำงานล่าสุด (Log)"),
-            _menu_item("2", "ตั้งค่าระบบตรวจจับเครื่องค้าง", hint=pf_on),
-            _menu_item("3", "ดูตำแหน่งที่เก็บไฟล์ข้อมูล"),
-            _menu_item("4", "ทดสอบส่งข้อความเข้าห้อง Discord"),
+            _menu_item("2", "ตั้งค่าระบบ Lua Heartbeat (autoexec)", C_OK if cfg_get(cfg, "lua_hb_enabled") else "", hint=hb_on),
+            _menu_item("3", "ตั้งค่าระบบตรวจจับเครื่องค้าง", hint=pf_on),
+            _menu_item("4", "ดูตำแหน่งที่เก็บไฟล์ข้อมูล"),
+            _menu_item("5", "ทดสอบส่งข้อความเข้าห้อง Discord"),
             b_row(""),
-            _menu_item("5", "เคลียร์บอทเบื้องหลังที่ค้างอยู่ (หยุด Boot เดิม)", C_WARN),
-            _menu_item("6", "รีสตาร์ตเครื่องมือถือทันที", C_ERR),
+            _menu_item("6", "เคลียร์บอทเบื้องหลังที่ค้างอยู่ (หยุด Boot เดิม)", C_WARN),
+            _menu_item("7", "รีสตาร์ตเครื่องมือถือทันที", C_ERR),
             b_row(""),
             _menu_item("0", "กลับหน้าเมนูหลัก", C_DIM),
             b_bot(),
             "",
         ]
         _out(*rows)
-        c = ask("พิมพ์ตัวเลข", " [1-6 หรือ 0]")
+        c = ask("พิมพ์ตัวเลข", " [1-7 หรือ 0]")
         if c == "1":
             menu_5_log()
         elif c == "2":
-            menu_6_phone_freeze(cfg)
+            menu_lua_heartbeat(cfg)
         elif c == "3":
-            menu_7_storage()
+            menu_6_phone_freeze(cfg)
         elif c == "4":
-            menu_9_send_message(cfg)
+            menu_7_storage()
         elif c == "5":
-            menu_k_kill_boot()
+            menu_9_send_message(cfg)
         elif c == "6":
+            menu_k_kill_boot()
+        elif c == "7":
             menu_8_reboot()
         elif c == "0" or not c:
             return
