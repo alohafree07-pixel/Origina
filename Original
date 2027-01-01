@@ -151,7 +151,7 @@ REJOIN_HARD_TIMEOUT_EXTRA = 150
 FATAL_CONFIRM = 3
 FATAL_RETRY_SECONDS = 1800
 KEY_PANEL_CONFIRM = 2
-BOT_VERSION = "2.6.1"
+BOT_VERSION = "2.7.0"
 MSG_TTL = 60  # ทุกข้อความที่บอทส่งจะถูกลบอัตโนมัติภายใน 60 วินาที
 CONFIRM_MSG_TTL = 180  # ข้อความยืนยันปุ่มอันตรายให้เวลาอ่านและรันคำสั่งนานขึ้น
 DEFAULT_TARGET_SW_DP = 800  # ค่า Smallest Width (dp) สำหรับ 1-Click Setting
@@ -276,6 +276,8 @@ STATE = {
     "lua_hb_fps": 0,
     "lua_hb_user": "",
     "lua_hb_place": "",
+    "lua_hb_data": {},
+    "sys_metrics": {},
 }
 BG_TASKS = set()
 REJOIN_HISTORY = []
@@ -690,10 +692,19 @@ def print_bot_dashboard():
         b_row(f"{pill} {C_VAL}{status}{RESET}"),
         b_sep("ภาพรวม"),
         b_row(kv("แมพ", f"{C_VAL}{place_v}{RESET}")),
+        b_row(kv("ในเกม", (
+            f"{C_OK}{trim_visible((STATE['lua_hb_data'].get('stage') or STATE['lua_hb_user'] or 'ออนไลน์'), 20)}{RESET}"
+            + (f" {C_VAL}· {STATE['lua_hb_data']['wave']}{RESET}" if STATE.get('lua_hb_data', {}).get('wave') else "")
+            + (f" {C_DIM}({STATE['lua_hb_fps']}fps/{STATE['lua_hb_data'].get('ping', 0)}ms){RESET}" if STATE.get('lua_hb_fps') else "")
+        ) if hb_active else f"{C_DIM}รอข้อมูลจาก Lua...{RESET}")),
+        b_row(kv("ตัวเครื่อง", (
+            (f"{C_VAL}RAM {STATE['sys_metrics']['ram_pct']}%{RESET} " if 'ram_pct' in STATE.get('sys_metrics', {}) else "")
+            + (f"{C_DIM}· แบต {STATE['sys_metrics']['battery']}%{RESET} " if 'battery' in STATE.get('sys_metrics', {}) else "")
+            + (f"{C_DIM}· {STATE['sys_metrics']['temp_c']:.1f}°C{RESET}" if 'temp_c' in STATE.get('sys_metrics', {}) else "")
+        ).strip() or f"{C_DIM}-{RESET}")),
         b_row(kv("Rejoin", f"{C_VAL}{STATE.get('rejoin_total', 0)}{RESET} ครั้ง "
                            f"{C_DIM}· {fmt_ago(STATE.get('last_successful_rejoin', 0.0))}{RESET}")),
         b_row(kv("รีจอยถัดไป", _format_auto_rejoin_text())),
-        b_row(kv("โหมด", mode_v)),
         b_sep("ตรวจสอบอัตโนมัติ"),
         b_row(kv("จอนิ่ง", bar(frozen, frozen_need))),
         b_row(kv("CPU นิ่ง", bar(hang, hang_need) if hang_need > 0 else f"{C_DIM}ปิดใช้งาน{RESET}")),
@@ -1551,7 +1562,7 @@ def _rel_ts(ts):
     return f"<t:{ts}:R>" if ts > 0 else None
 
 def get_discord_embed(is_paused, info=None):
-    """สร้าง Dashboard แบบการ์ดเดียวรวมข้อความและภาพหน้าจอไว้ในกรอบเดียวกัน"""
+    """สร้าง Dashboard แบบละเอียด แสดงข้อมูลไอดี ด่าน/เวฟ ประสิทธิภาพเกม สเปกเครื่อง และการรีจอยครบในการ์ดเดียว"""
     info = info or {}
     if (STATE.get("bot_unresponsive") or STATE.get("net_dropped")
             or STATE.get("probe_fail", 0) >= PROBE_FAIL_ALERT):
@@ -1576,20 +1587,114 @@ def get_discord_embed(is_paused, info=None):
     if desc:
         embed.description = desc[:4000]
 
-    place_label = format_map_label(info.get('place', '-') or '-')
+    hb_active = bool(STATE.get("lua_hb_active"))
+    hb = STATE.get("lua_hb_data") or {}
+    sys_m = STATE.get("sys_metrics") or {}
+    cfg_place = str(info.get("place", "") or "").strip()
+
+    # --- หมวดที่ 1: ข้อมูลบัญชี & สถานะในแมพจริง (Lua Real-time) ---
+    if hb_active and hb:
+        uname = hb.get("user") or "-"
+        lvl = hb.get("level") or ""
+        lvl_tag = f" `({lvl})`" if lvl else ""
+        cur_pid = str(hb.get("place_id") or "")
+        stage_txt = hb.get("stage") or ""
+        if not stage_txt:
+            if cur_pid and cfg_place and cur_pid != cfg_place and cur_pid != "0":
+                stage_txt = f"อยู่ในดันเจี้ยน/แมตช์ ({cur_pid})"
+            elif cur_pid and cur_pid != "0":
+                stage_txt = f"อยู่ในแมพหลัก ({format_map_label(cur_pid)})"
+            else:
+                stage_txt = "-"
+        wave_txt = hb.get("wave") or "-"
+        pl_cnt = hb.get("players", 0)
+        pl_max = hb.get("max_players", 0)
+        pl_str = f"`{pl_cnt}/{pl_max}`" if pl_max else (f"`{pl_cnt}`" if pl_cnt else "`-`")
+
+        acc_lines = [
+            f"ไอดี: `{uname}`{lvl_tag}",
+            f"ด่าน: `{trim_visible(stage_txt, 34)}`",
+            f"เวฟ: `{wave_txt}` · คนในเซิร์ฟ: {pl_str}",
+        ]
+        stats_str = hb.get("stats") or ""
+        if stats_str:
+            acc_lines.append(f"ข้อมูล: `{trim_visible(stats_str, 38)}`")
+        custom_st = hb.get("custom") or ""
+        if custom_st:
+            acc_lines.append(f"สคริปต์: `{trim_visible(custom_st, 38)}`")
+    else:
+        acc_lines = [
+            "สถานะ Lua: `รอเชื่อมต่อในเกม...`",
+            f"แมพเป้าหมาย: `{format_map_label(cfg_place or '-')}`",
+        ]
+
+    embed.add_field(
+        name="👤 ไอดี & สถานะในเกม",
+        value="\n".join(acc_lines),
+        inline=True,
+    )
+
+    # --- หมวดที่ 2: ประสิทธิภาพเกม & สุขภาพเครื่อง (FPS / Ping / RAM / แบต / อุณหภูมิ) ---
+    perf_lines = []
+    if hb_active and hb:
+        fps_v = hb.get("fps", 0)
+        ping_v = hb.get("ping", 0)
+        lmem_v = hb.get("mem_mb", 0)
+        perf_lines.append(f"FPS: `{fps_v}` · Ping: `{ping_v} ms`")
+        if lmem_v > 0:
+            perf_lines.append(f"RAM เกม: `{lmem_v:,} MB`")
+    else:
+        perf_lines.append("FPS / Ping: `รอเข้าแมพ`")
+
+    ram_used = sys_m.get("ram_used_gb")
+    ram_tot = sys_m.get("ram_total_gb")
+    ram_pct = sys_m.get("ram_pct")
+    if ram_used is not None and ram_tot:
+        perf_lines.append(f"RAM เครื่อง: `{ram_used:.1f}/{ram_tot:.1f} GB ({ram_pct}%)`")
+
+    batt = sys_m.get("battery")
+    temp_c = sys_m.get("temp_c")
+    hw_parts = []
+    if batt is not None:
+        hw_parts.append(f"🔋 `{batt}%`")
+    if temp_c is not None:
+        hw_parts.append(f"🌡️ `{temp_c:.1f}°C`")
+    if hw_parts:
+        perf_lines.append(" · ".join(hw_parts))
+
+    embed.add_field(
+        name="⚡ ประสิทธิภาพ & เครื่อง",
+        value="\n".join(perf_lines) if perf_lines else "`-`",
+        inline=True,
+    )
+
+    # --- หมวดที่ 3: การรีจอย & เวลาทำงาน ---
+    place_label = format_map_label(cfg_place or "-")
     last_v = _rel_ts(info.get("last_ts")) or "`ยังไม่เคย`"
     next_v = _rel_ts(info.get("next_ts")) or f"`{info.get('auto', '-') or '-'}`"
-    fps_str = f" · ⚡ `{STATE['lua_hb_fps']} FPS`" if (STATE.get("lua_hb_active") and STATE.get("lua_hb_fps", 0) > 0) else ""
-    user_str = f" · 👤 `{STATE['lua_hb_user']}`" if (STATE.get("lua_hb_active") and STATE.get("lua_hb_user")) else ""
+    in_game_sec = hb.get("session_sec", 0) if (hb_active and hb) else (
+        int(time.time() - STATE["game_start_time"]) if STATE.get("game_start_time", 0) > 0 else 0
+    )
+    in_game_str = fmt_dur(in_game_sec) if in_game_sec > 0 else "00:00:00"
+
     embed.add_field(
-        name="🎮 เกม & รีจอย",
-        value=(f"แมพ `{place_label}` · รีจอย `{info.get('rejoin', 0)}` ครั้ง{fps_str}{user_str}\n"
-               f"ล่าสุด {last_v} · รอบถัดไป {next_v}"),
+        name="🎮 การรีจอย & เวลาออนไลน์",
+        value=(
+            f"แมพตั้งต้น `{place_label}` · อยู่ในรอบนี้ `{in_game_str}`\n"
+            f"รีจอยสะสม `{info.get('rejoin', 0)}` ครั้ง · ล่าสุด {last_v} · รอบถัดไป {next_v}"
+        ),
         inline=False,
     )
+
+    up_sec = time.time() - STATE["session_start"] if STATE.get("session_start", 0) > 0 else 0
+    footer_parts = []
     shot_t = info.get("shot_time")
     if shot_t:
-        embed.set_footer(text=f"📸 ภาพหน้าจอล่าสุดเมื่อ {shot_t}  •  v{BOT_VERSION}")
+        footer_parts.append(f"📸 ภาพเมื่อ {shot_t}")
+    if up_sec > 0:
+        footer_parts.append(f"⏱️ บอทรันมา {fmt_dur(up_sec)}")
+    footer_parts.append(f"v{BOT_VERSION}")
+    embed.set_footer(text="  •  ".join(footer_parts))
     return embed
 
 async def join_roblox_async(cfg):
@@ -1695,21 +1800,31 @@ LUA_HB_GLOB = (
     f"/sdcard/Android/data/{PACKAGE_NAME}/files/*/[Ww]orkspace/{LUA_HB_FILE_NAME}"
 )
 
-LUA_HEARTBEAT_SOURCE = """-- rbbot_heartbeat v1 (auto-generated by ROBLOX AUTO BOT)
-if getgenv and getgenv().__RBBOT_HB_RUNNING then return end
-if getgenv then getgenv().__RBBOT_HB_RUNNING = true end
+LUA_HEARTBEAT_SOURCE = """-- rbbot_heartbeat v2 (auto-generated by ROBLOX AUTO BOT)
+if getgenv then
+    if getgenv().__RBBOT_HB_STOP then
+        pcall(getgenv().__RBBOT_HB_STOP)
+    end
+end
 if type(writefile) ~= "function" then return end
+
+local active = true
+if getgenv then
+    getgenv().__RBBOT_HB_STOP = function() active = false end
+end
 
 task.spawn(function()
     local HttpService = game:GetService("HttpService")
     local Players = game:GetService("Players")
     local RunService = game:GetService("RunService")
     local GuiService = game:GetService("GuiService")
+    local Stats = game:GetService("Stats")
 
+    local startClock = os.clock()
     local fps = 60
     local frames = 0
     local lastClock = os.clock()
-    RunService.Heartbeat:Connect(function()
+    local hbConn = RunService.Heartbeat:Connect(function()
         frames = frames + 1
         local now = os.clock()
         if now - lastClock >= 1 then
@@ -1719,25 +1834,144 @@ task.spawn(function()
         end
     end)
 
-    while true do
+    local cachedWave, cachedStage, cachedLevel, cachedStats = "", "", "", ""
+    local lastGuiScan = 0
+
+    local function cleanText(s)
+        if type(s) ~= "string" then return "" end
+        s = s:gsub("<[^>]+>", ""):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+        return s
+    end
+
+    local function scanGameInfo(lp)
+        if not lp then return end
+        -- 1. ดึงข้อมูลจาก leaderstats (ใช้ได้กับเกือบทุกแมพใน Roblox)
+        local lsParts = {}
+        local ls = lp:FindFirstChild("leaderstats")
+        if ls then
+            for _, v in ipairs(ls:GetChildren()) do
+                if v:IsA("ValueBase") then
+                    local val = tostring(v.Value)
+                    if #val > 0 and #val <= 20 then
+                        table.insert(lsParts, v.Name .. ": " .. val)
+                    end
+                end
+            end
+        end
+
+        -- 2. สแกนข้อความ HUD จาก PlayerGui ทุก 10 วินาที (หา Wave, ด่าน/Floor, Level, Gems/Gold)
+        local pg = lp:FindFirstChild("PlayerGui")
+        local wave, stage, level = "", "", ""
+        local currencies = {}
+        if pg then
+            local count = 0
+            for _, d in ipairs(pg:GetDescendants()) do
+                count = count + 1
+                if count > 2500 then break end
+                if d:IsA("TextLabel") and d.Visible then
+                    local raw = d.Text
+                    if type(raw) == "string" and #raw >= 3 and #raw <= 90 then
+                        local t = cleanText(raw)
+                        local low = t:lower()
+                        if wave == "" and (low:match("^wave%s*%d+") or low:match("wave%s*%d+%s*/%s*%d+")) then
+                            wave = t
+                        elseif level == "" and (low:match("^level%s*%d+") or low:match("^lv%.?%s*%d+")) then
+                            level = t:match("^[Ll][evl%.]+%s*%d+") or t
+                        elseif stage == "" and (
+                            low:find("dungeon", 1, true) or low:find("floor ", 1, true)
+                            or low:find("act ", 1, true) or low:find("infinite", 1, true)
+                            or low:find("survival", 1, true) or low:find("raid", 1, true)
+                            or low:find("portal", 1, true) or low:find("challenge", 1, true)
+                            or low:find("stage ", 1, true)
+                        ) and not low:find("view ", 1, true) and #t <= 55 then
+                            stage = t
+                        elseif #currencies < 2 then
+                            local nm = d.Name:lower()
+                            if (nm:find("gem") or nm:find("gold") or nm:find("coin") or nm:find("yen") or nm:find("cash"))
+                                    and t:match("^[%d,%.]+[kKmMbB]?$") then
+                                table.insert(currencies, d.Name .. ": " .. t)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        cachedWave = wave
+        cachedStage = stage
+        cachedLevel = level
+        if #lsParts > 0 then
+            cachedStats = table.concat(lsParts, " | ")
+        elseif #currencies > 0 then
+            cachedStats = table.concat(currencies, " | ")
+        else
+            cachedStats = ""
+        end
+    end
+
+    while active do
         pcall(function()
             local lp = Players.LocalPlayer
             local errCode = 0
             pcall(function()
                 errCode = GuiService:GetErrorCode().Value
             end)
+
+            local pingMs = 0
+            pcall(function()
+                pingMs = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue() + 0.5)
+            end)
+            if pingMs <= 0 and lp then
+                pcall(function()
+                    pingMs = math.floor((lp:GetNetworkPing() or 0) * 1000 + 0.5)
+                end)
+            end
+
+            local memMb = 0
+            pcall(function()
+                memMb = math.floor(Stats:GetTotalMemoryUsageMb() + 0.5)
+            end)
+
+            local nowClock = os.clock()
+            if nowClock - lastGuiScan >= 10 then
+                lastGuiScan = nowClock
+                pcall(scanGameInfo, lp)
+            end
+
+            local customStatus = ""
+            if getgenv and type(getgenv().RBBOT_STATUS) == "string" then
+                customStatus = getgenv().RBBOT_STATUS
+            end
+
+            local pCount, pMax = 0, 0
+            pcall(function()
+                pCount = #Players:GetPlayers()
+                pMax = Players.MaxPlayers
+            end)
+
             local data = HttpService:JSONEncode({
                 ts = os.time(),
                 place_id = tostring(game.PlaceId or 0),
                 job_id = tostring(game.JobId or ""),
                 user = lp and tostring(lp.Name) or "",
                 fps = fps,
+                ping = pingMs,
+                mem_mb = memMb,
+                players = pCount,
+                max_players = pMax,
+                session_sec = math.floor(nowClock - startClock),
+                wave = cachedWave,
+                stage = cachedStage,
+                level = cachedLevel,
+                stats = cachedStats,
+                custom = customStatus,
                 err_code = errCode
             })
             writefile("rbbot_hb.json", data)
         end)
         task.wait(5)
     end
+    if hbConn then pcall(function() hbConn:Disconnect() end) end
 end)
 """
 
@@ -1842,6 +2076,12 @@ def parse_lua_heartbeat(probe):
         fps = int(data.get("fps", 0) or 0)
     except (TypeError, ValueError):
         fps = 0
+    def _int(k):
+        try:
+            return int(data.get(k, 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
     return {
         "age": max(0, age),
         "ts": lua_ts,
@@ -1849,6 +2089,16 @@ def parse_lua_heartbeat(probe):
         "job_id": str(data.get("job_id", "") or ""),
         "user": str(data.get("user", "") or ""),
         "fps": fps,
+        "ping": _int("ping"),
+        "mem_mb": _int("mem_mb"),
+        "players": _int("players"),
+        "max_players": _int("max_players"),
+        "session_sec": _int("session_sec"),
+        "wave": str(data.get("wave", "") or "").strip(),
+        "stage": str(data.get("stage", "") or "").strip(),
+        "level": str(data.get("level", "") or "").strip(),
+        "stats": str(data.get("stats", "") or "").strip(),
+        "custom": str(data.get("custom", "") or "").strip(),
         "err_code": err_code,
     }
 
@@ -1890,6 +2140,7 @@ def update_and_check_lua_heartbeat(cfg, probe, in_grace=False):
             STATE["lua_hb_fps"] = hb["fps"]
             STATE["lua_hb_user"] = hb["user"]
             STATE["lua_hb_place"] = hb["place_id"]
+            STATE["lua_hb_data"] = hb
             if not in_grace and hb["place_id"] in ("0", ""):
                 return False, REASON_LOBBY
             return True, "ปกติ (Lua Real-time)"
@@ -1930,7 +2181,12 @@ def _build_health_commands(cfg, want_ui):
         "cpu": 'if [ -n "$_AFTER" ]; then echo "$_AFTER" | cut -d" " -f12,13; fi',
         "proc_state": 'if [ -n "$_AFTER" ]; then echo "$_AFTER" | cut -d" " -f1; fi',
         "oom_adj": 'if [ -n "$_P" ]; then cat "/proc/$_P/oom_score_adj" 2>/dev/null || true; fi',
-        "lua_hb": 'if [ -n "$_HB_FILE" ]; then HMT=$(stat -c %Y "$_HB_FILE" 2>/dev/null || echo "$_NOW"); echo $((_NOW-HMT)); head -c 1024 "$_HB_FILE" 2>/dev/null; fi',
+        "lua_hb": 'if [ -n "$_HB_FILE" ]; then HMT=$(stat -c %Y "$_HB_FILE" 2>/dev/null || echo "$_NOW"); echo $((_NOW-HMT)); head -c 2048 "$_HB_FILE" 2>/dev/null; fi',
+        "sys_info": (
+            'grep -E "^(MemTotal|MemAvailable):" /proc/meminfo 2>/dev/null || true; '
+            'echo "BAT=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || true)"; '
+            'echo "TMP=$(cat /sys/class/power_supply/battery/temp 2>/dev/null || cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || true)"'
+        ),
     }
     if want_ui:
         cmds["ui_xml"] = f"{_t(8, 'uiautomator dump ' + UI_TMP)} >/dev/null 2>&1; cat {UI_TMP} 2>/dev/null; rm -f {UI_TMP}"
@@ -1985,9 +2241,39 @@ def _is_roblox_foreground(probe):
 
     return False, True
 
+def _update_sys_metrics(probe):
+    raw = probe.get("sys_info", "")
+    if not raw:
+        return
+    m_tot = re.search(r"MemTotal:\s*(\d+)", raw)
+    m_ava = re.search(r"MemAvailable:\s*(\d+)", raw)
+    m_bat = re.search(r"BAT=(\d+)", raw)
+    m_tmp = re.search(r"TMP=(-?\d+)", raw)
+    metrics = {}
+    if m_tot and m_ava:
+        tot_kb = int(m_tot.group(1))
+        ava_kb = int(m_ava.group(1))
+        if tot_kb > 0:
+            used_kb = max(0, tot_kb - ava_kb)
+            metrics["ram_total_gb"] = tot_kb / (1024 * 1024)
+            metrics["ram_used_gb"] = used_kb / (1024 * 1024)
+            metrics["ram_pct"] = int(round(used_kb * 100 / tot_kb))
+    if m_bat:
+        b = int(m_bat.group(1))
+        if 0 <= b <= 100:
+            metrics["battery"] = b
+    if m_tmp:
+        t = int(m_tmp.group(1))
+        temp_c = (t / 1000.0) if t > 1000 else ((t / 10.0) if t > 120 else float(t))
+        if 0 < temp_c < 115:
+            metrics["temp_c"] = temp_c
+    if metrics:
+        STATE["sys_metrics"] = metrics
+
 def analyze_probe(cfg, probe):
     if not probe_ok(probe):
         return True, REASON_PROBE_FAIL
+    _update_sys_metrics(probe)
     if not probe.get("pidof", "").strip():
         return False, "แอป Roblox ปิดตัวลง (App Crashed)"
 
@@ -3370,6 +3656,7 @@ async def do_rejoin(channel, done_message, reason="ไม่ระบุสา�
             STATE["lua_hb_fps"] = 0
             STATE["lua_hb_user"] = ""
             STATE["lua_hb_place"] = ""
+            STATE["lua_hb_data"] = {}
             await delete_key_messages()
 
             try:
@@ -4145,7 +4432,7 @@ class Monitor:
             "phone_freeze_hits": 0, "phone_test_at": 0.0, "phone_alert_at": 0.0, "cap_fail": 0,
             "phone_pass_streak": 0,
             "lua_hb_active": False, "lua_hb_last_ts": 0.0,
-            "lua_hb_fps": 0, "lua_hb_user": "", "lua_hb_place": "",
+            "lua_hb_fps": 0, "lua_hb_user": "", "lua_hb_place": "", "lua_hb_data": {}, "sys_metrics": {},
             "mode_discord": self.use_discord, "session_start": now,
         })
         reset_dash_state()
