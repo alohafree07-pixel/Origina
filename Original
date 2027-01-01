@@ -149,8 +149,10 @@ REJOIN_HARD_TIMEOUT_EXTRA = 150
 FATAL_CONFIRM = 3
 FATAL_RETRY_SECONDS = 1800
 KEY_PANEL_CONFIRM = 2
-BOT_VERSION = "2.1.1"
+BOT_VERSION = "2.2.0"
 MSG_TTL = 60  # ทุกข้อความที่บอทส่งจะถูกลบอัตโนมัติภายใน 60 วินาที
+CONFIRM_MSG_TTL = 180  # ข้อความยืนยันปุ่มอันตรายให้เวลาอ่านและรันคำสั่งนานขึ้น
+DEFAULT_TARGET_SW_DP = 800  # ค่า Smallest Width (dp) สำหรับ 1-Click Setting
 
 DC_BACKOFF_BASE = 5
 DC_BACKOFF_MAX = 300
@@ -961,6 +963,103 @@ def has_root():
 
 def reboot_phone():
     run_root_text("sync; svc power reboot 2>/dev/null || reboot 2>/dev/null || /system/bin/reboot", timeout=10)
+
+def get_display_metrics_root():
+    """อ่านขนาดหน้าจอ (px), ความหนาแน่น (dpi) และคำนวณ Smallest Width (dp) ปัจจุบันผ่านสิทธิ์ root"""
+    res = batch_root({
+        "size": "wm size 2>/dev/null || true",
+        "density": "wm density 2>/dev/null || true",
+        "disp": "dumpsys window displays 2>/dev/null | head -n 40 || true",
+        "dev": "settings get global development_settings_enabled 2>/dev/null || true",
+    }, timeout=15)
+
+    size_txt = res.get("size", "")
+    dens_txt = res.get("density", "")
+    disp_txt = res.get("disp", "")
+
+    w = h = None
+    m_ov = re.search(r"Override size:\s*(\d+)\s*x\s*(\d+)", size_txt, re.I)
+    m_ph = re.search(r"Physical size:\s*(\d+)\s*x\s*(\d+)", size_txt, re.I)
+    if m_ov:
+        w, h = int(m_ov.group(1)), int(m_ov.group(2))
+    elif m_ph:
+        w, h = int(m_ph.group(1)), int(m_ph.group(2))
+    else:
+        m_cur = re.search(r"cur=(\d+)x(\d+)", disp_txt) or re.search(r"init=(\d+)x(\d+)", disp_txt)
+        if m_cur:
+            w, h = int(m_cur.group(1)), int(m_cur.group(2))
+
+    phys_dpi = cur_dpi = None
+    m_dp = re.search(r"Physical density:\s*(\d+)", dens_txt, re.I)
+    m_do = re.search(r"Override density:\s*(\d+)", dens_txt, re.I)
+    if m_dp:
+        phys_dpi = int(m_dp.group(1))
+    if m_do:
+        cur_dpi = int(m_do.group(1))
+    elif phys_dpi:
+        cur_dpi = phys_dpi
+    else:
+        m_dd = re.search(r"(\d+)\s*dpi", disp_txt)
+        if m_dd:
+            phys_dpi = cur_dpi = int(m_dd.group(1))
+
+    min_px = min(w, h) if (w and h) else None
+    cur_sw_dp = int(min_px * 160 / cur_dpi) if (min_px and cur_dpi) else None
+    phys_sw_dp = int(min_px * 160 / phys_dpi) if (min_px and phys_dpi) else None
+    dev_enabled = res.get("dev", "").strip() == "1"
+
+    return {
+        "width": w,
+        "height": h,
+        "min_px": min_px,
+        "physical_dpi": phys_dpi,
+        "current_dpi": cur_dpi,
+        "current_sw_dp": cur_sw_dp,
+        "physical_sw_dp": phys_sw_dp,
+        "dev_enabled": dev_enabled,
+    }
+
+def apply_one_click_device_setup(target_sw_dp=DEFAULT_TARGET_SW_DP):
+    """เปิดโหมดนักพัฒนา (Developer Options) และปรับ Smallest Width (dp) ผ่าน root โดยตรง"""
+    target_sw_dp = max(320, min(1600, int(target_sw_dp)))
+    info = get_display_metrics_root()
+    min_px = info.get("min_px")
+    if not min_px:
+        return False, "อ่านความละเอียดหน้าจอจากเครื่องไม่ได้ (ตรวจสอบสิทธิ์ root / wm size)", info
+
+    # สูตรเดียวกับ Android Developer Options (SmallestWidthPreferenceController):
+    # densityDpi = max(72, (minDimensionPx * 160) // targetSwDp)
+    target_dpi = max(72, (min_px * 160) // target_sw_dp)
+    old_sw = info.get("current_sw_dp") or "-"
+    old_dpi = info.get("current_dpi") or "-"
+
+    cmd = (
+        "settings put global development_settings_enabled 1 >/dev/null 2>&1; "
+        f"wm density {target_dpi} >/dev/null 2>&1; "
+        "echo OK"
+    )
+    out = run_root_text(cmd, timeout=15)
+    if "OK" not in out:
+        return False, "สั่งตั้งค่าผ่าน root ไม่สำเร็จ", info
+
+    after = get_display_metrics_root()
+    new_sw = after.get("current_sw_dp") or target_sw_dp
+    new_dpi = after.get("current_dpi") or target_dpi
+    summary = (
+        f"เปิด Developer Options แล้ว | Smallest width: {old_sw} dp ({old_dpi} dpi) "
+        f"→ {new_sw} dp ({new_dpi} dpi) [จอ {after['width']}x{after['height']}]"
+    )
+    return True, summary, after
+
+def reset_display_smallest_width():
+    """คืนค่าความหนาแน่นหน้าจอ (Smallest width) กลับเป็นค่าเริ่มต้นของเครื่อง (เช่น 360 dp)"""
+    out = run_root_text("wm density reset >/dev/null 2>&1; echo OK", timeout=15)
+    after = get_display_metrics_root()
+    if "OK" not in out:
+        return False, "รีเซ็ตค่าหน้าจอไม่สำเร็จ", after
+    sw = after.get("current_sw_dp") or "-"
+    dpi = after.get("current_dpi") or "-"
+    return True, f"คืนค่าเริ่มต้นของเครื่องแล้ว → Smallest width: {sw} dp ({dpi} dpi)", after
 
 def clear_termux_junk():
     home = os.path.expanduser("~")
@@ -1817,6 +1916,7 @@ def print_ui(cfg):
         b_sep("เริ่มใช้งาน"),
         _menu_item("3", "เริ่มเฝ้าจอ & Auto Rejoin", C_OK),
         _menu_item("4", "Preset แมพ", hint=f"Place ID {PRESET_PLACE_ID}"),
+        _menu_item("S", "1-Click ตั้งค่าเครื่อง + บูต", C_OK, hint=f"Dev + {DEFAULT_TARGET_SW_DP}dp → B"),
         b_sep("ตั้งค่า"),
         _menu_item("1", "ตั้งค่าแมพ", hint="Place ID / VIP"),
         _menu_item("2", "ตั้งค่า Discord Bot", hint="Token / ห้อง"),
@@ -1906,18 +2006,45 @@ def menu_4_preset_bot(cfg):
             b_top("เลือก Preset"),
             _menu_item("1", "ตั้งค่า Place ID", hint=PRESET_PLACE_ID),
             _menu_item("2", "ตั้งค่า Place ID + ติดตั้ง Boot + เริ่มทันที", C_OK, hint="Preset + B + 3"),
+            _menu_item("3", f"Full 1-Click (Dev + {DEFAULT_TARGET_SW_DP}dp + Preset + Boot + เริ่ม)", C_OK),
             _menu_item("0", "กลับเมนูหลัก", C_DIM),
             b_bot(),
             "",
         ]
         _out(*rows)
-        c = ask("เลือกตัวเลือก", " [1/2/0]")
+        c = ask("เลือกตัวเลือก", " [1/2/3/0]")
         if c == "1":
             cfg["place_id"] = PRESET_PLACE_ID
             save_config(cfg)
             ui_ok(f"ตั้งค่า Place ID เป็น {PRESET_PLACE_ID} เรียบร้อย")
             time.sleep(1.5)
         elif c == "2":
+            cfg["place_id"] = PRESET_PLACE_ID
+            cfg["auto_update"] = True
+            save_config(cfg)
+            ui_ok(f"ตั้งค่า Place ID เป็น {PRESET_PLACE_ID} เรียบร้อย")
+            if discord_configured(cfg):
+                ok_boot, boot_info = install_boot_script()
+                if ok_boot:
+                    ui_ok(f"ติดตั้ง Termux:Boot เรียบร้อย ({boot_info})")
+                else:
+                    ui_warn(f"ติดตั้ง Termux:Boot ไม่สำเร็จ: {boot_info}")
+            else:
+                ui_warn("ข้ามการติดตั้ง Termux:Boot (ยังไม่ได้ตั้งค่า Discord ในเมนู 2)")
+            time.sleep(1.2)
+            menu_3_start_bot(cfg)
+            return
+        elif c == "3":
+            if not has_root():
+                ui_err("ใช้สิทธิ์ root ไม่ได้ — ตรวจสอบสิทธิ์ root ของ Termux ก่อน")
+                time.sleep(2)
+                continue
+            ok_dp, summary_dp, _ = apply_one_click_device_setup(DEFAULT_TARGET_SW_DP)
+            if ok_dp:
+                ui_ok(summary_dp)
+                add_history("1-Click Setup", summary_dp)
+            else:
+                ui_warn(f"ปรับ Smallest Width ไม่สำเร็จ: {summary_dp}")
             cfg["place_id"] = PRESET_PLACE_ID
             cfg["auto_update"] = True
             save_config(cfg)
@@ -2055,7 +2182,22 @@ async def _dc_pace():
     if slot > now:
         await asyncio.sleep(slot - now)
 
-async def _safe_send(channel, critical=False, persistent=False, **kwargs):
+async def _followup_send_ttl(interaction: discord.Interaction, content=None, *, ttl=MSG_TTL, **kwargs):
+    """ส่งข้อความ followup โดยไม่ส่ง delete_after เข้า Webhook.send (กัน TypeError ใน discord.py) แล้วตั้งเวลาลบเอง"""
+    kwargs.pop("delete_after", None)
+    kwargs["wait"] = True
+    msg = await interaction.followup.send(content, **kwargs)
+    if ttl and ttl > 0 and msg is not None:
+        async def _del_later(target=msg, delay=float(ttl)):
+            await asyncio.sleep(delay)
+            try:
+                await target.delete()
+            except Exception:
+                pass
+        spawn(_del_later())
+    return msg
+
+async def _safe_send(channel, critical=False, persistent=False, file_factory=None, **kwargs):
     """ส่งข้อความทั่วไปให้หมดอายุใน 60 วินาที ยกเว้น Dashboard ที่ต้องคงอยู่"""
     if persistent:
         # Dashboard เป็นข้อความควบคุมหลัก: ห้ามตั้ง delete_after
@@ -2067,8 +2209,11 @@ async def _safe_send(channel, critical=False, persistent=False, **kwargs):
         return None
     for attempt in range(DC_SEND_RETRIES):
         await _dc_pace()
+        send_kwargs = dict(kwargs)
+        if file_factory is not None:
+            send_kwargs["file"] = file_factory()
         try:
-            msg = await channel.send(**kwargs)
+            msg = await channel.send(**send_kwargs)
             dc_note_success()
             return msg
         except Exception as e:
@@ -2256,12 +2401,14 @@ def _cli_send(argv):
     print(("OK: " if ok else "ERROR: ") + info)
     return 0 if ok else 1
 
-DASH = {"msg": None, "lock": None, "shot_time": None, "created_at": 0.0}
+DASH = {"msg": None, "lock": None, "shot_time": None, "created_at": 0.0, "last_note": ""}
 
 def reset_dash_state():
     DASH["msg"] = None
     DASH["lock"] = None
+    DASH["shot_time"] = None
     DASH["created_at"] = 0.0
+    DASH["last_note"] = ""
 
 def _load_dash_id(channel_id=None):
     try:
@@ -2348,12 +2495,16 @@ def _format_auto_rejoin_text():
         return f"อีก {mins} นาที {secs} วินาที"
     return f"อีก {secs} วินาที"
 
-async def _send_bot_report_impl(channel, message="", include_screenshot=False):
+async def _send_bot_report_impl(channel, message=None, include_screenshot=False):
     if not await _dc_gate(False):
         return
     last_rejoin_str = "ยังไม่เคย Rejoin"
     if STATE.get("last_successful_rejoin", 0.0) > 0:
         last_rejoin_str = datetime.fromtimestamp(STATE["last_successful_rejoin"]).strftime("%Y-%m-%d %H:%M:%S")
+
+    if message is not None:
+        DASH["last_note"] = str(message)
+    active_note = DASH.get("last_note", "")
 
     content = ""
     auto_hrs = float(cfg_get(CFG, 'auto_rejoin_hours'))
@@ -2363,10 +2514,9 @@ async def _send_bot_report_impl(channel, message="", include_screenshot=False):
     info = {"place": CFG.get('place_id', ''), "rejoin": STATE['rejoin_total'],
             "last": last_rejoin_str, "auto": _format_auto_rejoin_text(),
             "last_ts": STATE.get("last_successful_rejoin", 0.0), "next_ts": next_ts,
-            "status": get_status_text(), "note": str(message) if message else ""}
+            "status": get_status_text(), "note": active_note}
 
     try:
-        embed = await asyncio.to_thread(get_discord_embed, STATE["paused"], info)
         view = ControlView()
         img_bytes = await asyncio.to_thread(capture_screenshot_bytes) if include_screenshot else None
 
@@ -2375,12 +2525,17 @@ async def _send_bot_report_impl(channel, message="", include_screenshot=False):
 
         if img_bytes:
             DASH["shot_time"] = datetime.now().strftime("%H:%M:%S")
-        if img_bytes or DASH["shot_time"]:
-            embed.set_image(url="attachment://screenshot.png")
-        content = ""
 
         async with _loop_lock(DASH, "lock"):
             msg, gone = await _get_dash_msg(channel)
+            has_existing_shot = bool(
+                msg and any(getattr(a, "filename", "") == "screenshot.png"
+                            for a in getattr(msg, "attachments", ()))
+            )
+            embed = await asyncio.to_thread(get_discord_embed, STATE["paused"], info)
+            if img_bytes or has_existing_shot:
+                embed.set_image(url="attachment://screenshot.png")
+
             # Dashboard เป็นข้อความถาวร: แก้ไขข้อความเดิม ห้ามลบหรือกำหนด delete_after
             if msg:
                 try:
@@ -2388,11 +2543,12 @@ async def _send_bot_report_impl(channel, message="", include_screenshot=False):
                     if img_bytes:
                         kwargs["attachments"] = [make_file()]
                     await _dc_pace()
-                    await msg.edit(**kwargs)
+                    DASH["msg"] = await msg.edit(**kwargs)
                     dc_note_success()
                     return
                 except discord.NotFound:
                     DASH["msg"] = None
+                    DASH["shot_time"] = None if not img_bytes else DASH["shot_time"]
                     gone = True
                 except Exception as e:
                     delay = dc_note_failure(e)
@@ -2402,13 +2558,16 @@ async def _send_bot_report_impl(channel, message="", include_screenshot=False):
                 log("เชื่อมต่อ Discord ไม่เสถียร — ข้ามการส่งรายงานรอบนี้", YELLOW)
                 return
 
+            # กรณีสร้างข้อความใหม่ ต้องตั้งรูปเฉพาะเมื่อมีไฟล์แนบจริงเท่านั้น กันรูปเสีย
+            embed_new = await asyncio.to_thread(get_discord_embed, STATE["paused"], info)
             if img_bytes:
+                embed_new.set_image(url="attachment://screenshot.png")
                 new_msg = await _safe_send(
-                    channel, persistent=True, content=content, embed=embed,
-                    file=make_file(), view=view)
+                    channel, persistent=True, file_factory=make_file,
+                    content=content, embed=embed_new, view=view)
             else:
                 new_msg = await _safe_send(
-                    channel, persistent=True, content=content, embed=embed, view=view)
+                    channel, persistent=True, content=content, embed=embed_new, view=view)
             if new_msg:
                 DASH["msg"] = new_msg
                 DASH["created_at"] = time.time()
@@ -2416,7 +2575,7 @@ async def _send_bot_report_impl(channel, message="", include_screenshot=False):
     except Exception as e:
         log(f"ส่งรายงานพลาด: {e}", RED)
 
-async def send_bot_report(channel, message="", include_screenshot=False):
+async def send_bot_report(channel, message=None, include_screenshot=False):
     try:
         await asyncio.wait_for(
             _send_bot_report_impl(channel, message, include_screenshot),
@@ -2459,7 +2618,7 @@ async def send_key_alert(channel, interval):
         kwargs = dict(content=content, allowed_mentions=discord.AllowedMentions(users=True),
                       delete_after=MSG_TTL)
         if img_bytes:
-            kwargs["file"] = discord.File(io.BytesIO(img_bytes), filename="key_panel.png")
+            kwargs["file_factory"] = lambda: discord.File(io.BytesIO(img_bytes), filename="key_panel.png")
         sent = await asyncio.wait_for(_safe_send(channel, **kwargs), timeout=REPORT_TIMEOUT)
         if sent is not None:
             log("🔑 แท็ก Discord: พบหน้าต่าง Key", YELLOW, force_redraw=True)
@@ -2655,6 +2814,8 @@ async def do_rejoin(channel, done_message, reason="ไม่ระบุสา�
     rejoin_lock = _loop_lock(STATE, "lock")
 
     ok = False
+    healthy = True
+    health_reason = ""
     async with rejoin_lock:
         cooldown = max(10, int(cfg_get(CFG, "rejoin_cooldown_seconds")))
         since = time.time() - STATE.get("last_rejoin_attempt", 0.0)
@@ -2673,13 +2834,13 @@ async def do_rejoin(channel, done_message, reason="ไม่ระบุสา�
         except asyncio.TimeoutError:
             log("❌ Rejoin ค้างเกินเวลา ยกเลิกรอบนี้ (จะลองใหม่)", RED, force_redraw=True)
             ok = False
-        if ok:
+
+        touch_heartbeat()
+        if STATE.get("paused"):
+            ok = False
+        elif ok:
             now = time.time()
             STATE["game_start_time"] = now
-            STATE["last_screenshot"] = now
-            STATE["last_successful_rejoin"] = now
-            STATE["last_auto_rejoin"] = now
-            STATE["rejoin_total"] += 1
             STATE["frozen_count"] = 0
             STATE["last_frame_sig"] = None
             STATE["bg_count"] = 0
@@ -2694,28 +2855,35 @@ async def do_rejoin(channel, done_message, reason="ไม่ระบุสา�
             STATE["last_key_alert"] = 0.0
             await delete_key_messages()
 
-    touch_heartbeat()
+            try:
+                healthy, health_reason = await asyncio.wait_for(
+                    asyncio.get_running_loop().run_in_executor(ROOT_POOL, analyze_game_health, CFG),
+                    timeout=90)
+            except Exception as e:
+                logger.warning(f"ตรวจสุขภาพหลัง Rejoin เกินเวลา/ผิดพลาด: {e!r}")
+                healthy, health_reason = True, "ข้ามการตรวจหลังเข้าเกม"
+            touch_heartbeat()
+
+            if healthy:
+                done_ts = time.time()
+                STATE["last_screenshot"] = done_ts
+                STATE["last_successful_rejoin"] = done_ts
+                STATE["last_auto_rejoin"] = done_ts
+                STATE["rejoin_total"] += 1
 
     if STATE.get("paused"):
         if channel:
             await send_bot_report(channel, "⏸️ หยุดพักระหว่าง Rejoin แล้ว")
         return False
 
+    if ok and not healthy:
+        log(f"พบปัญหาหลังเข้าเกม: {health_reason}", RED)
+        add_history("Rejoin Failed", health_reason)
+        if channel:
+            await send_bot_report(channel, f"⚠️ **เข้าเกมแล้วติดปัญหาทันที:** {health_reason}", True)
+        return False
+
     if ok:
-        try:
-            healthy, health_reason = await asyncio.wait_for(
-                asyncio.get_running_loop().run_in_executor(ROOT_POOL, analyze_game_health, CFG),
-                timeout=90)
-        except Exception as e:
-            logger.warning(f"ตรวจสุขภาพหลัง Rejoin เกินเวลา/ผิดพลาด: {e!r}")
-            healthy, health_reason = True, "ข้ามการตรวจหลังเข้าเกม"
-        touch_heartbeat()
-        if not healthy:
-            log(f"พบปัญหาหลังเข้าเกม: {health_reason}", RED)
-            add_history("Rejoin Failed", health_reason)
-            if channel:
-                await send_bot_report(channel, f"⚠️ **เข้าเกมแล้วติดปัญหาทันที:** {health_reason}", True)
-            return False
         log("เข้าแมพสำเร็จ", GREEN, force_redraw=True)
     else:
         log("❌ Rejoin ล้มเหลว", RED, force_redraw=True)
@@ -2759,8 +2927,7 @@ class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการต�
         self.inp_pid = discord.ui.TextInput(label='Place ID', default=str(cfg_get(CFG, 'place_id')), required=True)
         self.inp_sm = discord.ui.TextInput(label='รอบแคปหน้าจอ (นาที)', default=str(cfg_get(CFG, 'screenshot_minutes')), required=True)
         self.inp_auto_rejoin = discord.ui.TextInput(label='บังคับรีจอยอัตโนมัติ (ชั่วโมง, 0=ปิด)', default=str(cfg_get(CFG, 'auto_rejoin_hours')), required=True)
-        self.inp_exec = discord.ui.TextInput(label='โฟลเดอร์ AutoExec', default=str(cfg_get(CFG, 'autoexec_path')), required=True)
-        for item in (self.inp_pid, self.inp_sm, self.inp_auto_rejoin, self.inp_exec):
+        for item in (self.inp_pid, self.inp_sm, self.inp_auto_rejoin):
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -2790,12 +2957,6 @@ class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการต�
         except ValueError:
             errors.append("บังคับรีจอย ≥ 0")
 
-        exec_path = normalize_path(self.inp_exec.value)
-        if valid_path(exec_path):
-            updates["autoexec_path"] = exec_path
-        else:
-            errors.append("โฟลเดอร์ไม่ถูกต้อง")
-
         if errors:
             return await interaction.response.send_message("❌ " + ", ".join(errors), ephemeral=True, delete_after=MSG_TTL)
 
@@ -2810,7 +2971,10 @@ class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการต�
         save_config(CFG)
         add_history("Settings", f"โดย {interaction.user.name}: " + ", ".join(f"{k}={v}" for k, v in updates.items()))
         await interaction.response.send_message(
-            f"✅ **อัปเดตการตั้งค่าสำเร็จ**\n🎮 Place ID: `{CFG['place_id']}`\n⏰ บังคับรีจอย: `{CFG['auto_rejoin_hours']} ชม.`\n📂 AutoExec: `{CFG['autoexec_path']}`", ephemeral=True, delete_after=MSG_TTL)
+            f"✅ **อัปเดตการตั้งค่าสำเร็จ**\n🎮 Place ID: `{CFG['place_id']}`\n📸 รอบแคปจอ: `{CFG['screenshot_minutes']} นาที`\n⏰ บังคับรีจอย: `{CFG['auto_rejoin_hours']} ชม.`",
+            ephemeral=True, delete_after=MSG_TTL)
+        if interaction.channel:
+            spawn(send_bot_report(interaction.channel, "⚙️ อัปเดตการตั้งค่าผ่าน Discord"))
         log("อัปเดตการตั้งค่าผ่าน Discord", GREEN)
 
 def _rejoin_in_progress():
@@ -2884,7 +3048,7 @@ def build_history_pages(budget=1700):
 
 class HistoryView(discord.ui.View):
     def __init__(self, pages, summary, total):
-        super().__init__(timeout=180)
+        super().__init__(timeout=max(10, MSG_TTL - 5))
         self.pages = pages
         self.summary = summary
         self.total = total
@@ -3051,29 +3215,22 @@ class ActionMenuView(discord.ui.View):
     @discord.ui.button(label="พัก", emoji="⏸️", style=discord.ButtonStyle.secondary, row=0, custom_id="btn_pause")
     async def btn_pause(self, interaction, button):
         if STATE["paused"]:
-            try:
-                await interaction.message.edit(view=ActionMenuView())
-            except Exception:
-                pass
-            return await interaction.response.send_message("⚠️ Paused อยู่แล้ว", ephemeral=True, delete_after=MSG_TTL)
+            return await interaction.response.edit_message(
+                content="🎛️ **แผงควบคุมบอท** · ⚠️ หยุดพักอยู่แล้ว", view=ActionMenuView())
         STATE["paused"] = True
         STATE["auto_paused"] = False
         add_history("Pause", f"โดย {interaction.user.name}")
         log("หยุดพักระบบ", YELLOW, force_redraw=True)
-        await interaction.response.send_message("⏸️ Pause แล้ว!", ephemeral=True, delete_after=MSG_TTL)
-        try:
-            await interaction.message.edit(view=ActionMenuView())
-        except Exception:
-            pass
+        await interaction.response.edit_message(
+            content="🎛️ **แผงควบคุมบอท** · ⏸️ หยุดพักระบบแล้ว", view=ActionMenuView())
+        if interaction.channel:
+            spawn(send_bot_report(interaction.channel, f"⏸️ หยุดพักระบบโดย {interaction.user.name}"))
 
     @discord.ui.button(label="เดินต่อ", emoji="▶️", style=discord.ButtonStyle.success, row=0, custom_id="btn_resume")
     async def btn_resume(self, interaction, button):
         if not STATE["paused"]:
-            try:
-                await interaction.message.edit(view=ActionMenuView())
-            except Exception:
-                pass
-            return await interaction.response.send_message("⚠️ ทำงานอยู่แล้ว", ephemeral=True, delete_after=MSG_TTL)
+            return await interaction.response.edit_message(
+                content="🎛️ **แผงควบคุมบอท** · ⚠️ ระบบกำลังทำงานอยู่แล้ว", view=ActionMenuView())
         STATE["paused"] = False
         STATE["auto_paused"] = False
         STATE["fail_count"] = 0
@@ -3084,11 +3241,10 @@ class ActionMenuView(discord.ui.View):
         touch_heartbeat()
         add_history("Resume", f"โดย {interaction.user.name}")
         log("เดินระบบต่อ", GREEN, force_redraw=True)
-        await interaction.response.send_message("▶️ Resume แล้ว!", ephemeral=True, delete_after=MSG_TTL)
-        try:
-            await interaction.message.edit(view=ActionMenuView())
-        except Exception:
-            pass
+        await interaction.response.edit_message(
+            content="🎛️ **แผงควบคุมบอท** · ▶️ เดินระบบต่อแล้ว", view=ActionMenuView())
+        if interaction.channel:
+            spawn(send_bot_report(interaction.channel, f"▶️ เดินระบบต่อโดย {interaction.user.name}"))
 
     @discord.ui.button(label="ปิดเกม", emoji="⏹️", style=discord.ButtonStyle.danger, row=0, custom_id="btn_stop")
     async def btn_stop(self, interaction, button):
@@ -3099,7 +3255,7 @@ class ActionMenuView(discord.ui.View):
             return "🛑 ปิดแอปแล้ว"
         await interaction.response.send_message(
             "⚠️ ต้องการปิดเกมจริงหรือไม่? (ถ้าไม่ได้กดพัก บอทอาจ Rejoin ให้เอง)",
-            view=ConfirmActionView(_do), ephemeral=True, delete_after=MSG_TTL)
+            view=ConfirmActionView(_do), ephemeral=True, delete_after=CONFIRM_MSG_TTL)
 
     @discord.ui.button(label="เปลี่ยนแมพ", emoji="🗺️", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_map")
     async def btn_map(self, interaction, button):
@@ -3115,7 +3271,7 @@ class ActionMenuView(discord.ui.View):
         await interaction.response.defer(ephemeral=True)
         await asyncio.to_thread(clear_termux_junk)
         add_history("Clean Termux", f"โดย {interaction.user.name}")
-        await interaction.followup.send("🧹 ลบขยะ Termux แล้ว!", ephemeral=True, delete_after=MSG_TTL)
+        await _followup_send_ttl(interaction, "🧹 ลบขยะ Termux แล้ว!", ephemeral=True)
 
     @discord.ui.button(label="ลบ Log", emoji="🗑️", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_clear_logs")
     async def btn_clear_logs(self, interaction, button):
@@ -3126,7 +3282,7 @@ class ActionMenuView(discord.ui.View):
             return "🗑️ ลบ Log แล้ว!"
         await interaction.response.send_message(
             "⚠️ ต้องการลบ Log เกมทั้งหมดจริงหรือไม่?",
-            view=ConfirmActionView(_do), ephemeral=True, delete_after=MSG_TTL)
+            view=ConfirmActionView(_do), ephemeral=True, delete_after=CONFIRM_MSG_TTL)
 
     @discord.ui.button(label="เช็คเครื่อง", emoji="🧊", style=discord.ButtonStyle.secondary, row=2, custom_id="btn_phone_check")
     async def btn_phone_check(self, interaction, button):
@@ -3143,10 +3299,10 @@ class ActionMenuView(discord.ui.View):
             else:
                 result = f"❔ ตรวจสอบไม่สำเร็จ/สรุปไม่ได้\nรายละเอียด: {str(detail)[:900]}"
                 add_history("Phone Freeze Check", f"โดย {interaction.user.name}: สรุปไม่ได้ — {detail}")
-            await interaction.followup.send(result, ephemeral=True, delete_after=MSG_TTL)
+            await _followup_send_ttl(interaction, result, ephemeral=True)
         except Exception as e:
             logger.error("Discord phone check error:\n%s", traceback.format_exc())
-            await interaction.followup.send(f"❌ ตรวจสอบล้มเหลว: `{type(e).__name__}`", ephemeral=True, delete_after=MSG_TTL)
+            await _followup_send_ttl(interaction, f"❌ ตรวจสอบล้มเหลว: `{type(e).__name__}`", ephemeral=True)
 
     @discord.ui.button(label="ประวัติ", emoji="📜", style=discord.ButtonStyle.secondary, row=2, custom_id="btn_history")
     async def btn_history(self, interaction, button):
@@ -3168,7 +3324,7 @@ class ActionMenuView(discord.ui.View):
             msg = f"❌ เปิดประวัติไม่สำเร็จ: `{type(e).__name__}` (ดูรายละเอียดใน Log เมนู 5)"
             try:
                 if interaction.response.is_done():
-                    await interaction.followup.send(msg, ephemeral=True, delete_after=MSG_TTL)
+                    await _followup_send_ttl(interaction, msg, ephemeral=True)
                 else:
                     await interaction.response.send_message(msg, ephemeral=True, delete_after=MSG_TTL)
             except Exception:
@@ -3185,22 +3341,39 @@ class ActionMenuView(discord.ui.View):
             return f"🗑️ ล้างประวัติ {count} รายการแล้ว"
         await interaction.response.send_message(
             f"⚠️ ต้องการล้างประวัติ {len(REJOIN_HISTORY)} รายการจริงหรือไม่? (กู้คืนไม่ได้)",
-            view=ConfirmActionView(_do), ephemeral=True, delete_after=MSG_TTL)
+            view=ConfirmActionView(_do), ephemeral=True, delete_after=CONFIRM_MSG_TTL)
 
     @discord.ui.button(label="อัปเดตบอท", emoji="⬆️", style=discord.ButtonStyle.primary, row=2, custom_id="btn_update")
     async def btn_update(self, interaction, button):
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             _, result = await trigger_self_update(f"โดย {interaction.user.name}")
-            await interaction.followup.send(result, ephemeral=True, delete_after=MSG_TTL)
+            await _followup_send_ttl(interaction, result, ephemeral=True)
         except Exception as e:
             logger.error("Discord self-update error:\n%s", traceback.format_exc())
-            await interaction.followup.send(f"❌ อัปเดตล้มเหลว: `{type(e).__name__}`", ephemeral=True, delete_after=MSG_TTL)
+            await _followup_send_ttl(interaction, f"❌ อัปเดตล้มเหลว: `{type(e).__name__}`", ephemeral=True)
+
+    @discord.ui.button(label="จอ 800dp", emoji="⚡", style=discord.ButtonStyle.primary, row=3, custom_id="btn_dpi_800")
+    async def btn_dpi_800(self, interaction, button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            ok, summary, _ = await asyncio.to_thread(apply_one_click_device_setup, DEFAULT_TARGET_SW_DP)
+            if ok:
+                STATE["last_frame_sig"] = None
+                STATE["phone_last_sig"] = None
+                add_history("1-Click 800dp", f"โดย {interaction.user.name}: {summary}")
+                log(f"⚡ 1-Click 800dp: {summary}", GREEN, force_redraw=True)
+                await _followup_send_ttl(interaction, f"⚡ **ตั้งค่าสำเร็จ!**\n{summary}", ephemeral=True)
+            else:
+                await _followup_send_ttl(interaction, f"❌ **ตั้งค่าไม่สำเร็จ:** {summary}", ephemeral=True)
+        except Exception as e:
+            logger.error("btn_dpi_800 error:\n%s", traceback.format_exc())
+            await _followup_send_ttl(interaction, f"❌ ตั้งค่าล้มเหลว: `{type(e).__name__}`", ephemeral=True)
 
     @discord.ui.button(label="รีบูตเครื่อง", emoji="🔌", style=discord.ButtonStyle.danger, row=3, custom_id="btn_reboot")
     async def btn_reboot(self, interaction, button):
         await interaction.response.send_message(
-            "⚠️ ต้องการรีสตาร์ตมือถือจริงหรือไม่?", view=RebootConfirmView(), ephemeral=True, delete_after=MSG_TTL)
+            "⚠️ ต้องการรีสตาร์ตมือถือจริงหรือไม่?", view=RebootConfirmView(), ephemeral=True, delete_after=CONFIRM_MSG_TTL)
 
     @discord.ui.button(label="หยุด Boot", emoji="🛑", style=discord.ButtonStyle.danger, row=3, custom_id="btn_stop_boot")
     async def btn_stop_boot(self, interaction, button):
@@ -3211,7 +3384,7 @@ class ActionMenuView(discord.ui.View):
         await interaction.response.send_message(
             f"🚀 **สถานะ Termux:Boot**\n{enabled_state}\nแอป: **{app_state}** · สคริปต์: **{script_state}**\n"
             f"โหมดรันปัจจุบัน: **{'Service' if boot['service'] else 'Manual'}**\nเลือกวิธีหยุด:",
-            view=BootStopView(), ephemeral=True, delete_after=MSG_TTL)
+            view=BootStopView(), ephemeral=True, delete_after=CONFIRM_MSG_TTL)
 
     @discord.ui.button(
         label="ล้าง Roblox & Chrome",
@@ -3243,7 +3416,7 @@ class ActionMenuView(discord.ui.View):
             "⚠️ **ยืนยันการบังคับถอนการติดตั้ง Roblox, ลบข้อมูล Roblox ทั้งหมด และลบข้อมูล Google Chrome?**",
             view=ConfirmActionView(_do),
             ephemeral=True,
-            delete_after=MSG_TTL,
+            delete_after=CONFIRM_MSG_TTL,
         )
 
 class ControlView(discord.ui.View):
@@ -3353,7 +3526,6 @@ def menu_7_storage():
     _out(*rows)
     if not STORAGE["ok"]:
         ui_warn("ตอนนี้ใช้โฟลเดอร์สำรองในเครื่อง เพราะเขียนโฟลเดอร์ Download ไม่ได้")
-    ui_info("บอทแจ้งตำแหน่งนี้ใน Dashboard ของ Discord ด้วย")
     ui_info("Bot Token แยกเก็บในโฟลเดอร์ส่วนตัวของ Termux — แอปอื่นอ่านไม่ได้")
     ui_warn("อย่าลบโฟลเดอร์นี้ ถ้าลบ ค่าตั้งค่าทั้งหมดจะหาย")
     pause_enter()
@@ -3375,7 +3547,7 @@ class Monitor:
         self.bot_watchdog = tasks.loop(seconds=WATCHDOG_INTERVAL)(self._watchdog_body)
         self.dash_refresh = tasks.loop(seconds=3)(self._dash_refresh_body)
         self.presence_refresh = tasks.loop(seconds=60)(self._presence_refresh_body)
-        self.discord_dashboard_refresh = tasks.loop(seconds=MSG_TTL - 5)(self._discord_dashboard_refresh_body)
+        self.discord_dashboard_refresh = tasks.loop(seconds=300)(self._discord_dashboard_refresh_body)
         self.game_monitor_loop.before_loop(self._wait_ready)
         self.bot_watchdog.before_loop(self._wait_ready)
         self.presence_refresh.before_loop(self._wait_ready)
@@ -3797,7 +3969,7 @@ class Monitor:
             add_history("Get Stats (/)", f"โดย {interaction.user.name}")
             ch = monitor.get_channel() or interaction.channel
             await send_bot_report(ch, "📊 อัปเดตสถานะจาก /status", True)
-            await interaction.followup.send("✅ อัปเดต Dashboard แล้ว", ephemeral=True, delete_after=MSG_TTL)
+            await _followup_send_ttl(interaction, "✅ อัปเดต Dashboard แล้ว", ephemeral=True)
 
         @bot.tree.command(name="rejoin", description="บังคับ Rejoin เข้าแมพทันที")
         async def slash_rejoin(interaction: discord.Interaction):
@@ -3851,7 +4023,7 @@ class Monitor:
             log("🛑 สั่งปิดเกม (/stop)", YELLOW, force_redraw=True)
             await aroot(f"am force-stop {PACKAGE_NAME}")
             add_history("Stop Game (/)", f"โดย {interaction.user.name}")
-            await interaction.followup.send("🛑 ปิดแอป Roblox แล้ว", ephemeral=True, delete_after=MSG_TTL)
+            await _followup_send_ttl(interaction, "🛑 ปิดแอป Roblox แล้ว", ephemeral=True)
 
         @bot.tree.command(name="update", description="อัปเดตบอทจาก GitHub และรีสตาร์ตตัวเองทันที")
         async def slash_update(interaction: discord.Interaction):
@@ -3859,7 +4031,7 @@ class Monitor:
                 return
             await interaction.response.defer(ephemeral=True, thinking=True)
             _, result = await trigger_self_update(f"/update โดย {interaction.user.name}")
-            await interaction.followup.send(result, ephemeral=True, delete_after=MSG_TTL)
+            await _followup_send_ttl(interaction, result, ephemeral=True)
 
     def _run_discord(self):
         global DASHBOARD_ACTIVE
@@ -4058,9 +4230,7 @@ def _validate_update(data):
     except UnicodeDecodeError:
         return "ไม่ใช่ข้อความ UTF-8"
     if ("def main():" not in text or "--service" not in text or "if __name__" not in text
-            or "BOT_VERSION" not in text or "get_termux_boot_status" not in text
-            or 'kwargs["delete_after"] = MSG_TTL' not in text
-            or "persistent=True" not in text):
+            or "BOT_VERSION" not in text or "get_termux_boot_status" not in text):
         return "ไม่ใช่ไฟล์บอทที่ถูกต้อง"
     if "--self-update" not in text:
         return "ไฟล์ใหม่ไม่มีระบบอัปเดตอัตโนมัติ"
@@ -4339,6 +4509,120 @@ def menu_k_kill_boot():
         ui_info("ไม่พบโปรเซส Termux:Boot หรือบอทที่ค้างอยู่")
     pause_enter()
 
+def run_boot_setup_auto():
+    """รันขั้นตอนเมนู B แบบอัตโนมัติ (เปิด auto_update + ติดตั้ง/อัปเดตสคริปต์ Termux:Boot ทันที)"""
+    CFG["auto_update"] = True
+    save_config(CFG)
+    ui_ok("เปิดอัปเดตอัตโนมัติตอนบูต (auto_update = True)")
+    if not discord_configured(CFG):
+        miss = discord_missing_items(CFG)
+        ui_warn(f"ยังไม่สามารถติดตั้ง Termux:Boot อัตโนมัติได้ เพราะตั้งค่า Discord ยังไม่ครบ (ขาด: {', '.join(miss)})")
+        ui_info("กรุณาตั้งค่า Discord ในเมนู 2 ก่อน แล้วกด S หรือ B อีกครั้ง")
+        return False
+    app = termux_boot_app_installed()
+    if app:
+        ui_ok("ตรวจพบแอป Termux:Boot พร้อมใช้งาน")
+    else:
+        ui_warn("ยังไม่พบแอป Termux:Boot ในเครื่อง — อย่าลืมติดตั้งแอป Termux:Boot และกดเปิด 1 ครั้ง")
+    ok, info = install_boot_script()
+    if ok:
+        ui_ok(f"ติดตั้งสคริปต์ Termux:Boot เรียบร้อย ({info})")
+        add_history("1-Click Boot Enabled", info)
+        return True
+    ui_err(f"ติดตั้งสคริปต์ Termux:Boot ไม่สำเร็จ: {info}")
+    return False
+
+def menu_s_one_click_setup():
+    while True:
+        ui_screen(
+            "1-Click Device Setting & Boot",
+            f"เปิดโหมดนักพัฒนา + ปรับ Smallest width เป็น {DEFAULT_TARGET_SW_DP} dp ผ่าน Root แล้วเริ่มตั้งค่าบูต (B)",
+        )
+        if not has_root():
+            ui_err("ไม่พบสิทธิ์ root (su) — ฟีเจอร์นี้ต้องใช้เครื่องที่ผ่านการ root แล้ว")
+            pause_enter()
+            return
+
+        metrics = get_display_metrics_root()
+        res_txt = f"{metrics['width']}x{metrics['height']}" if metrics.get("width") else "ไม่ทราบ"
+        sw_txt = f"{metrics['current_sw_dp']} dp ({metrics['current_dpi']} dpi)" if metrics.get("current_sw_dp") else "ไม่ทราบ"
+        phys_txt = f"{metrics['physical_sw_dp']} dp ({metrics['physical_dpi']} dpi)" if metrics.get("physical_sw_dp") else "-"
+        dev_txt = f"{C_OK}เปิดอยู่{RESET}" if metrics.get("dev_enabled") else f"{C_WARN}ปิดอยู่{RESET}"
+        boot_st = get_termux_boot_status()
+        boot_txt = f"{C_OK}ติดตั้งแล้ว{RESET}" if boot_st["script"] else f"{C_WARN}ยังไม่ติดตั้ง{RESET}"
+
+        rows = [
+            b_top("สถานะเครื่องปัจจุบัน"),
+            b_row(kv("ขนาดจอ", f"{C_VAL}{res_txt}{RESET}")),
+            b_row(kv("ความกว้างตอนนี้", f"{C_VAL}{sw_txt}{RESET} {C_DIM}(ค่าเดิม {phys_txt}){RESET}")),
+            b_row(kv("โหมดนักพัฒนา", dev_txt)),
+            b_row(kv("Termux:Boot", boot_txt)),
+            b_sep("เลือกคำสั่ง 1-Click"),
+            _menu_item("1", f"1-Click เต็มรูปแบบ (เปิด Dev + {DEFAULT_TARGET_SW_DP} dp + ติดตั้ง Boot B อัตโนมัติ)", C_OK),
+            _menu_item("2", f"เปิด Dev + ปรับจอ {DEFAULT_TARGET_SW_DP} dp แล้วเข้าหน้าเมนู B ด้วยตัวเอง"),
+            _menu_item("3", "กำหนดค่า Smallest width (dp) เอง + ติดตั้ง Boot B"),
+            _menu_item("4", "คืนค่าหน้าจอกลับเป็นค่าเดิมของเครื่อง (Reset ~360 dp)", C_WARN),
+            _menu_item("0", "กลับเมนูหลัก", C_DIM),
+            b_bot(),
+            "",
+        ]
+        _out(*rows)
+        c = ask("เลือกตัวเลือก", " [1-4/0]")
+        if c == "1":
+            ui_info(f"กำลังเปิด Developer Options และปรับ Smallest width → {DEFAULT_TARGET_SW_DP} dp...")
+            ok, summary, _ = apply_one_click_device_setup(DEFAULT_TARGET_SW_DP)
+            if not ok:
+                ui_err(summary)
+                pause_enter()
+                continue
+            ui_ok(summary)
+            add_history("1-Click Setup", summary)
+            ui_info("กำลังดำเนินการขั้นตอนฟังก์ชัน B (Termux:Boot) ต่อทันที...")
+            run_boot_setup_auto()
+            pause_enter()
+            return
+        elif c == "2":
+            ui_info(f"กำลังเปิด Developer Options และปรับ Smallest width → {DEFAULT_TARGET_SW_DP} dp...")
+            ok, summary, _ = apply_one_click_device_setup(DEFAULT_TARGET_SW_DP)
+            if not ok:
+                ui_err(summary)
+                pause_enter()
+                continue
+            ui_ok(summary)
+            add_history("1-Click Setup", summary)
+            time.sleep(1.2)
+            menu_b_boot()
+            return
+        elif c == "3":
+            val = ask("ใส่ค่า Smallest width (dp) ที่ต้องการ", f" [320-1600, ค่าแนะนำ {DEFAULT_TARGET_SW_DP}]")
+            if not val.isdigit() or not (320 <= int(val) <= 1600):
+                ui_err("กรุณาใส่ตัวเลขระหว่าง 320 ถึง 1600")
+                time.sleep(1.5)
+                continue
+            target = int(val)
+            ok, summary, _ = apply_one_click_device_setup(target)
+            if ok:
+                ui_ok(summary)
+                add_history("1-Click Custom DP", summary)
+                run_boot_setup_auto()
+            else:
+                ui_err(summary)
+            pause_enter()
+            return
+        elif c == "4":
+            ok, msg, _ = reset_display_smallest_width()
+            if ok:
+                ui_ok(msg)
+                add_history("Reset Display DP", msg)
+            else:
+                ui_err(msg)
+            pause_enter()
+        elif c == "0" or not c:
+            return
+        else:
+            ui_err(f"ไม่มีตัวเลือก '{c}'")
+            time.sleep(1)
+
 def menu_b_boot():
     ui_screen("เริ่มอัตโนมัติตอนเปิดเครื่อง", "ใช้แอป Termux:Boot เปิดบอทเองหลังรีสตาร์ต")
     if not discord_configured(CFG):
@@ -4435,6 +4719,19 @@ def main():
         ok, info = remove_boot_script()
         print(("OK: " if ok else "ERROR: ") + info)
         sys.exit(0 if ok else 1)
+    if "--1click" in sys.argv:
+        if not has_root():
+            print("ERROR: ไม่พบสิทธิ์ root (su)")
+            sys.exit(1)
+        CFG.update(load_config())
+        load_history()
+        ok_dp, summary_dp, _ = apply_one_click_device_setup(DEFAULT_TARGET_SW_DP)
+        print(("OK: " if ok_dp else "ERROR: ") + summary_dp)
+        if not ok_dp:
+            sys.exit(1)
+        add_history("1-Click CLI", summary_dp)
+        ok_boot = run_boot_setup_auto()
+        sys.exit(0 if ok_boot else 1)
     service = "--service" in sys.argv
     if service:
         HEADLESS[0] = True
@@ -4457,7 +4754,7 @@ def main():
     try:
         while True:
             print_ui(CFG)
-            choice = ask("เลือกเมนู", " [0-9/B/K]")
+            choice = ask("เลือกเมนู", " [0-9/S/B/K]")
             if choice == "1":
                 menu_1_set_map(CFG)
             elif choice == "2":
@@ -4476,6 +4773,8 @@ def main():
                 menu_8_reboot()
             elif choice == "9":
                 menu_9_send_message(CFG)
+            elif choice.lower() == "s":
+                menu_s_one_click_setup()
             elif choice.lower() == "b":
                 menu_b_boot()
             elif choice.lower() == "k":
