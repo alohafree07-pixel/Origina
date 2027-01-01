@@ -149,10 +149,22 @@ REJOIN_HARD_TIMEOUT_EXTRA = 150
 FATAL_CONFIRM = 3
 FATAL_RETRY_SECONDS = 1800
 KEY_PANEL_CONFIRM = 2
-BOT_VERSION = "2.3.0"
+BOT_VERSION = "2.4.1"
 MSG_TTL = 60  # ทุกข้อความที่บอทส่งจะถูกลบอัตโนมัติภายใน 60 วินาที
 CONFIRM_MSG_TTL = 180  # ข้อความยืนยันปุ่มอันตรายให้เวลาอ่านและรันคำสั่งนานขึ้น
 DEFAULT_TARGET_SW_DP = 800  # ค่า Smallest Width (dp) สำหรับ 1-Click Setting
+PRESET_PLACE_ID = "8304191830"
+PRESET_MAPS = [
+    ("1", "Anime Adventure", "8304191830"),
+]
+PRESET_MAP_NAMES = {pid: name for _, name, pid in PRESET_MAPS}
+
+def format_map_label(place_id):
+    pid = str(place_id or "").strip()
+    if not pid or pid == "-":
+        return "-"
+    name = PRESET_MAP_NAMES.get(pid)
+    return f"{name} ({pid})" if name else pid
 
 DC_BACKOFF_BASE = 5
 DC_BACKOFF_MAX = 300
@@ -209,6 +221,7 @@ DEFAULT_CONFIG = {
     "phone_freeze_reboot": True,
     "phone_freeze_max_reboots": 2,
     "auto_update": True,
+    "auto_800dp": True,
 }
 
 def cfg_get(cfg, key):
@@ -676,7 +689,7 @@ def print_bot_dashboard():
 
     mode_v = (f"{C_OK}Discord Bot{RESET}" if use_dc
               else f"{C_WARN}Local {C_DIM}(ไม่ใช้ Discord){RESET}")
-    place_v = trim_visible(CFG.get("place_id") or "-", 18)
+    place_v = trim_visible(format_map_label(CFG.get("place_id") or "-"), 26)
 
     n_log = max(3, min(8, rows - 19))
     recent = list(RECENT_LOGS)[-n_log:]
@@ -1060,6 +1073,40 @@ def reset_display_smallest_width():
     sw = after.get("current_sw_dp") or "-"
     dpi = after.get("current_dpi") or "-"
     return True, f"คืนค่าเริ่มต้นของเครื่องแล้ว → Smallest width: {sw} dp ({dpi} dpi)", after
+
+def ensure_display_800dp_sync(target_sw_dp=DEFAULT_TARGET_SW_DP):
+    """เช็คว่าหน้าจอเป็น target_sw_dp (เช่น 800 dp) หรือไม่ ถ้ายังไม่ใช่ให้ปรับให้ทันที"""
+    info = get_display_metrics_root()
+    min_px = info.get("min_px")
+    if not min_px:
+        return False, False, "อ่านขนาดหน้าจอไม่ได้", info
+    target_dpi = max(72, (min_px * 160) // int(target_sw_dp))
+    cur_dpi = info.get("current_dpi")
+    cur_sw = info.get("current_sw_dp")
+    if cur_dpi == target_dpi or (cur_sw is not None and abs(cur_sw - int(target_sw_dp)) <= 2):
+        return True, False, f"จอเป็น {cur_sw} dp ({cur_dpi} dpi) อยู่แล้ว", info
+
+    ok, summary, after = apply_one_click_device_setup(target_sw_dp)
+    if ok:
+        STATE["last_frame_sig"] = None
+        STATE["phone_last_sig"] = None
+    return ok, ok, summary, after
+
+async def ensure_display_800dp_async(cfg=None, target_sw_dp=DEFAULT_TARGET_SW_DP):
+    """เช็คและบังคับปรับจอเป็น 800 dp อัตโนมัติก่อนเริ่มทำงานหรือก่อน Rejoin"""
+    use_cfg = cfg if cfg is not None else CFG
+    if not cfg_get(use_cfg, "auto_800dp"):
+        return True, False
+    ok, changed, detail, _ = await _run_pool(
+        ensure_display_800dp_sync, target_sw_dp, hard_timeout=25
+    )
+    if changed:
+        log(f"⚡ ปรับหน้าจอเป็น {target_sw_dp} dp อัตโนมัติแล้ว ({detail})", GREEN, force_redraw=True)
+        add_history("Auto 800dp", detail)
+        await asyncio.sleep(1.5)
+    elif not ok:
+        logger.warning(f"ตรวจ/ปรับจอ {target_sw_dp}dp ไม่สำเร็จ: {detail}")
+    return ok, changed
 
 def clear_termux_junk():
     home = os.path.expanduser("~")
@@ -1459,6 +1506,7 @@ async def join_roblox_async(cfg):
         "stop": f"am force-stop {PACKAGE_NAME}",
         "rmlog": f"rm -f {LOG_GLOB} 2>/dev/null",
     })
+    await ensure_display_800dp_async(cfg, DEFAULT_TARGET_SW_DP)
     await asyncio.sleep(3)
 
     if vip_code.startswith("share:"):
@@ -1888,7 +1936,7 @@ def print_ui(cfg):
     has_place = bool(place)
     vip_tag = " + VIP" if cfg.get('vip_link_code') else ""
     if has_place:
-        place_v = f"{C_OK}●{RESET} {C_VAL}{trim_visible(place, 18)}{RESET}{C_DIM}{vip_tag}{RESET}"
+        place_v = f"{C_OK}●{RESET} {C_VAL}{trim_visible(format_map_label(place), 28)}{RESET}{C_DIM}{vip_tag}{RESET}"
     else:
         place_v = f"{C_ERR}● ยังไม่ได้ตั้งค่า{RESET} {C_DIM}(กด 2 หรือ 3){RESET}"
 
@@ -1920,7 +1968,7 @@ def print_ui(cfg):
         _menu_item("1", "เริ่มเดินบอท", C_OK if has_place else "", hint="เฝ้าจอ & รีจอยอัตโนมัติ"),
         _menu_item("2", "ตั้งค่าด่วน 1-Click", C_OK, hint=f"จอ {DEFAULT_TARGET_SW_DP}dp / แมพด่วน / บูต"),
         b_row(""),
-        _menu_item("3", "ตั้งค่าแมพเกม", hint="ใส่เลขแมพ หรือ ลิงก์ VIP"),
+        _menu_item("3", "ตั้งค่าแมพเกม", hint="มี Preset แมพด่วน / ลิงก์ VIP"),
         _menu_item("4", "ตั้งค่า Discord Bot", hint="ใส่ Token และห้องแจ้งเตือน"),
         _menu_item("5", "ตั้งค่าเปิดบอทอัตโนมัติ", hint="ทำงานเองเมื่อเปิดเครื่อง"),
         _menu_item("6", "เครื่องมือเพิ่มเติม", hint="ดู Log / แก้ค้าง / รีสตาร์ต"),
@@ -1932,32 +1980,111 @@ def print_ui(cfg):
     sys.stdout.write("\r\n".join(L) + "\r\n")
     sys.stdout.flush()
 
-def menu_1_set_map(cfg):
-    ui_screen("ตั้งค่าแมพ", "วางเลข Place ID หรือวางลิงก์แมพ/ลิงก์เซิร์ฟเวอร์ VIP เต็มๆ ได้เลย")
-    pid = ask("Place ID หรือลิงก์แมพ", f" [{cfg['place_id'] or '-'}]")
-    if pid:
-        extracted_pid = extract_place_id(pid)
-        if valid_place_id(extracted_pid):
-            cfg['place_id'] = extracted_pid
-            auto_vip = extract_vip_code(pid)
-            if auto_vip != pid.strip() and valid_vip(auto_vip):
-                cfg['vip_link_code'] = auto_vip
-                ui_info(f"ดึงรหัส VIP จากลิงก์ให้อัตโนมัติ: {auto_vip}")
-        else:
-            ui_err("Place ID ต้องเป็นตัวเลข หรือลิงก์แมพ Roblox ที่ถูกต้อง")
-    vip_cur = cfg.get('vip_link_code') or '-'
-    vip = ask("VIP Link / Code", f" [{vip_cur}] (วางลิงก์เต็มได้ / พิมพ์ - เพื่อลบ / Enter = คงเดิม)")
+def _prompt_vip_code(cfg):
+    vip_cur = cfg.get("vip_link_code") or ""
+    cur_hint = f"มีอยู่แล้ว ({trim_visible(vip_cur, 18)})" if vip_cur else "ยังไม่ได้ตั้ง (เข้าเซิร์ฟสาธารณะ)"
+    ui_info(f"เซิร์ฟ VIP ปัจจุบัน: {cur_hint}")
+    vip = ask("วางลิงก์เซิร์ฟ VIP", " (กด Enter = ข้าม/คงเดิม, พิมพ์ - = ลบ VIP)")
     if vip == "-":
-        cfg['vip_link_code'] = ""
+        cfg["vip_link_code"] = ""
+        ui_ok("ลบลิงก์เซิร์ฟ VIP แล้ว (จะเข้าเซิร์ฟปกติ)")
     elif vip:
         extracted_vip = extract_vip_code(vip)
         if valid_vip(extracted_vip):
-            cfg['vip_link_code'] = extracted_vip
+            cfg["vip_link_code"] = extracted_vip
+            ui_ok("บันทึกลิงก์เซิร์ฟ VIP เรียบร้อย")
         else:
-            ui_err("VIP Code หรือลิงก์ไม่ถูกต้อง")
-    save_config(cfg)
-    ui_ok("บันทึกเรียบร้อย")
-    time.sleep(1.5)
+            ui_err("รูปแบบลิงก์หรือรหัส VIP ไม่ถูกต้อง")
+
+def menu_1_set_map(cfg):
+    while True:
+        fix_tty()
+        sys.stdout.write("\033[2J\033[H")
+        cur_pid = cfg.get("place_id") or ""
+        cur_map = (f"{C_OK}●{RESET} {C_VAL}{format_map_label(cur_pid)}{RESET}"
+                   if cur_pid else f"{C_ERR}● ยังไม่ได้ตั้งค่า{RESET}")
+        cur_vip = (f"{C_OK}● ตั้งค่าแล้ว{RESET} {C_DIM}({trim_visible(cfg['vip_link_code'], 20)}){RESET}"
+                   if cfg.get("vip_link_code") else f"{C_DIM}○ ไม่ได้ตั้ง (เข้าเซิร์ฟสาธารณะ){RESET}")
+
+        rows = [
+            b_top("เมนู 3 · ตั้งค่าแมพเกม"),
+            b_row(kv("แมพปัจจุบัน", cur_map, lw=13)),
+            b_row(kv("เซิร์ฟ VIP", cur_vip, lw=13)),
+            b_sep("เลือกแมพด่วน (Preset Map)"),
+            b_row(""),
+        ]
+        for key, name, pid in PRESET_MAPS:
+            active_mark = "กำลังใช้งาน" if cur_pid == pid else pid
+            rows.append(_menu_item(key, f"Map {key} : {name}", C_OK if cur_pid != pid else "", hint=active_mark))
+
+        next_custom = str(len(PRESET_MAPS) + 1)
+        next_vip = str(len(PRESET_MAPS) + 2)
+        rows += [
+            b_row(""),
+            b_sep("ตั้งค่าเอง"),
+            _menu_item(next_custom, "ใส่เลข Place ID หรือวางลิงก์แมพอื่นเอง"),
+            _menu_item(next_vip, "ตั้งค่า / แก้ไข / ลบลิงก์เซิร์ฟ VIP"),
+            b_row(""),
+            _menu_item("0", "กลับหน้าเมนูหลัก", C_DIM),
+            b_bot(),
+            "",
+        ]
+        _out(*rows)
+        c = ask("พิมพ์ตัวเลข (หรือวางลิงก์แมพได้เลย)", f" [1-{next_vip} หรือ 0]")
+        if not c or c == "0":
+            return
+
+        preset_hit = next(((name, pid) for k, name, pid in PRESET_MAPS if c == k), None)
+        if preset_hit:
+            name, pid = preset_hit
+            cfg["place_id"] = pid
+            ui_ok(f"เลือกแมพ {name} ({pid}) เรียบร้อย!")
+            _prompt_vip_code(cfg)
+            save_config(cfg)
+            ui_ok("บันทึกการตั้งค่าแมพเรียบร้อย")
+            time.sleep(1.3)
+            return
+        elif c == next_custom:
+            pid_in = ask("ใส่เลข Place ID หรือวางลิงก์แมพ", f" [{cur_pid or '-'}]")
+            if pid_in:
+                extracted_pid = extract_place_id(pid_in)
+                if valid_place_id(extracted_pid):
+                    cfg["place_id"] = extracted_pid
+                    ui_ok(f"ตั้งค่าแมพเป็น {format_map_label(extracted_pid)}")
+                    auto_vip = extract_vip_code(pid_in)
+                    if auto_vip != pid_in.strip() and valid_vip(auto_vip):
+                        cfg["vip_link_code"] = auto_vip
+                        ui_ok(f"ดึงรหัสเซิร์ฟ VIP จากลิงก์ให้อัตโนมัติแล้ว")
+                    else:
+                        _prompt_vip_code(cfg)
+                    save_config(cfg)
+                    ui_ok("บันทึกเรียบร้อย")
+                    time.sleep(1.3)
+                    return
+                else:
+                    ui_err("Place ID ต้องเป็นตัวเลข หรือวางลิงก์แมพ Roblox ที่ถูกต้อง")
+                    time.sleep(1.5)
+        elif c == next_vip:
+            _prompt_vip_code(cfg)
+            save_config(cfg)
+            time.sleep(1.2)
+        else:
+            # รองรับกรณีผู้ใช้เผลอวางลิงก์แมพหรือเลข Place ID ยาวๆ ตรงช่องเลือกเมนูทันที
+            extracted_pid = extract_place_id(c)
+            if len(extracted_pid) >= 5 and valid_place_id(extracted_pid):
+                cfg["place_id"] = extracted_pid
+                auto_vip = extract_vip_code(c)
+                if auto_vip != c.strip() and valid_vip(auto_vip):
+                    cfg["vip_link_code"] = auto_vip
+                    ui_ok(f"ดึงแมพ {extracted_pid} + รหัส VIP จากลิงก์เรียบร้อย")
+                else:
+                    ui_ok(f"ตั้งค่าแมพเป็น {format_map_label(extracted_pid)}")
+                    _prompt_vip_code(cfg)
+                save_config(cfg)
+                time.sleep(1.3)
+                return
+            ui_err(f"ไม่มีตัวเลือก '{c}'")
+            time.sleep(1.2)
 
 def menu_2_set_bot(cfg):
     ui_screen("ตั้งค่า Discord Bot", "ไม่ตั้งก็ได้ — บอทจะรันโหมด Local ให้อัตโนมัติ")
@@ -1995,8 +2122,6 @@ def menu_2_set_bot(cfg):
     else:
         ui_ok("Discord ตั้งค่าครบ → จะใช้ Discord Bot อัตโนมัติ")
     pause_enter()
-
-PRESET_PLACE_ID = "8304191830"
 
 def menu_4_preset_bot(cfg):
     while True:
@@ -2409,25 +2534,59 @@ def reset_dash_state():
     DASH["created_at"] = 0.0
     DASH["last_note"] = ""
 
+DASH_HOME_CACHE = os.path.join(os.path.expanduser("~"), ".rb_last_dash.json")
+
+def _dash_candidate_files():
+    out = []
+    if DASH_FILE:
+        out.append(DASH_FILE)
+    if DASH_HOME_CACHE not in out:
+        out.append(DASH_HOME_CACHE)
+    for r in (_script_dir(), os.path.expanduser("~"), "/storage/emulated/0/Download", "/sdcard/Download"):
+        p = os.path.join(r, APP_DIR_NAME, PLAIN_NAMES["dash"])
+        if p not in out:
+            out.append(p)
+    return out
+
+def _load_dash_ids(channel_id=None):
+    """คืนรายการ message_id ของ Dashboard เก่าทั้งหมดที่บันทึกไว้ในทุกตำแหน่งเก็บไฟล์"""
+    mids = []
+    for p in _dash_candidate_files():
+        if not os.path.isfile(p):
+            continue
+        try:
+            data = read_json(p)
+            saved_ch = int(data.get("channel_id", 0) or 0)
+            mid = int(data.get("message_id", 0) or 0)
+            if channel_id and saved_ch and saved_ch != int(channel_id):
+                continue
+            if mid and mid not in mids:
+                mids.append(mid)
+        except Exception:
+            continue
+    return mids
+
+def _clear_dash_files():
+    for p in _dash_candidate_files():
+        try:
+            if os.path.isfile(p):
+                os.remove(p)
+        except OSError:
+            pass
+
 def _load_dash_id(channel_id=None):
-    try:
-        data = read_json(DASH_FILE)
-        saved_ch = int(data.get("channel_id", 0) or 0)
-        if channel_id and saved_ch and saved_ch != int(channel_id):
-            try:
-                os.remove(DASH_FILE)
-            except OSError:
-                pass
-            return None
-        return int(data.get("message_id", 0)) or None
-    except Exception:
-        return None
+    mids = _load_dash_ids(channel_id)
+    return mids[0] if mids else None
 
 def _save_dash_id(mid, channel_id=None):
-    try:
-        atomic_write_json(DASH_FILE, {"message_id": mid, "channel_id": int(channel_id or 0)})
-    except Exception:
-        pass
+    payload = {"message_id": int(mid), "channel_id": int(channel_id or 0)}
+    for p in (DASH_FILE, DASH_HOME_CACHE):
+        if not p:
+            continue
+        try:
+            atomic_write_json(p, payload, private=(p == DASH_HOME_CACHE))
+        except Exception:
+            pass
 
 async def _get_dash_msg(channel):
     if DASH["msg"]:
@@ -2447,36 +2606,58 @@ async def _get_dash_msg(channel):
         logger.warning(f"ดึงข้อความรายงานเดิมไม่สำเร็จ: {e!r}")
         return None, False
 
-async def cleanup_legacy_update_notices(channel, bot_user_id):
-    """เก็บกวาดข้อความแจ้งอัปเดตเก่าจากบอทตัวเอง โดยไม่แตะ Dashboard"""
-    markers = ("อัปเดตไฟล์", "อัปเดตถอน", "ย้อนกลับเวอร์ชัน")
+async def cleanup_previous_bot_messages(channel, bot_user_id, keep_message_id=None):
+    """ลบ Dashboard เก่าและข้อความแจ้งเตือนเดิมของบอทตัวนี้ที่ค้างอยู่ในห้องเมื่อเริ่มทำงานใหม่"""
+    if channel is None:
+        return 0
+    deleted_ids = set()
+    ch_id = getattr(channel, "id", None)
+
+    # 1. ลบตาม message_id ที่เคยบันทึกไว้ใน dash.json และ ~/.rb_last_dash.json โดยตรง (แม้ข้อความจะเก่าเกิน 100 ข้อความล่าสุด)
+    for mid in _load_dash_ids(ch_id):
+        if keep_message_id and mid == keep_message_id:
+            continue
+        try:
+            await _dc_pace()
+            old_msg = await channel.fetch_message(mid)
+            if getattr(getattr(old_msg, "author", None), "id", None) in (None, bot_user_id):
+                await _dc_pace()
+                await old_msg.delete()
+                deleted_ids.add(mid)
+        except (discord.NotFound, discord.Forbidden):
+            pass
+        except Exception as e:
+            logger.warning("ลบข้อความ Dashboard เดิมตาม ID (%s) ไม่สำเร็จ: %r", mid, e)
+
+    if keep_message_id is None:
+        _clear_dash_files()
+        DASH["msg"] = None
+
+    # 2. กวาดข้อความเก่าทั้งหมดของบอทตัวนี้ในประวัติห้อง (รวมทั้ง Dashboard เก่า, แจ้งเตือน Key, แจ้งเตือนเน็ตหลุด ฯลฯ)
     try:
         async for msg in channel.history(limit=100):
             if getattr(getattr(msg, "author", None), "id", None) != bot_user_id:
                 continue
-            body = str(getattr(msg, "content", "") or "")
-            if not any(marker in body for marker in markers):
+            if keep_message_id and msg.id == keep_message_id:
                 continue
-            # ข้อความแจ้งอัปเดตเก่าจาก standalone ไม่มีตัวตั้งเวลาลบที่ทำงานต่อ
-            # จึงลบข้อความที่เกิน 60 วินาทีทันที ส่วนข้อความใหม่ให้ลบเมื่อครบเวลา
-            age = max(0.0, (discord.utils.utcnow() - msg.created_at).total_seconds())
-            remaining = MSG_TTL - age
-            if remaining <= 0:
+            if msg.id in deleted_ids:
+                continue
+            try:
+                await _dc_pace()
                 await msg.delete()
-            else:
-                async def _delete_later(target=msg, delay=remaining):
-                    await asyncio.sleep(delay)
-                    try:
-                        await target.delete()
-                    except (discord.NotFound, discord.Forbidden):
-                        pass
-                    except Exception as exc:
-                        logger.warning("ลบข้อความแจ้งอัปเดตเก่าไม่สำเร็จ: %r", exc)
-                spawn(_delete_later())
+                deleted_ids.add(msg.id)
+            except (discord.NotFound, discord.Forbidden):
+                pass
+            except Exception as exc:
+                logger.warning("ลบข้อความค้างของบอท (%s) ไม่สำเร็จ: %r", msg.id, exc)
     except discord.Forbidden:
-        logger.info("ข้ามการเก็บกวาดข้อความแจ้งอัปเดต: ไม่มีสิทธิ์อ่านประวัติห้อง")
+        logger.info("ข้ามการกวาดประวัติห้อง: บอทไม่มีสิทธิ์ Read Message History")
     except Exception as e:
-        logger.warning("เก็บกวาดข้อความแจ้งอัปเดตเก่าไม่สำเร็จ: %r", e)
+        logger.warning("กวาดข้อความเก่าของบอทไม่สำเร็จ: %r", e)
+
+    if deleted_ids:
+        log(f"🧹 ลบข้อความ/Dashboard เก่าที่ค้างอยู่แล้ว {len(deleted_ids)} ข้อความ", CYAN)
+    return len(deleted_ids)
 
 def _format_auto_rejoin_text():
     auto_rejoin_hrs = float(cfg_get(CFG, 'auto_rejoin_hours'))
@@ -2568,9 +2749,18 @@ async def _send_bot_report_impl(channel, message=None, include_screenshot=False)
                 new_msg = await _safe_send(
                     channel, persistent=True, content=content, embed=embed_new, view=view)
             if new_msg:
+                old_mids = _load_dash_ids(getattr(channel, "id", None))
                 DASH["msg"] = new_msg
                 DASH["created_at"] = time.time()
                 _save_dash_id(new_msg.id, getattr(channel, "id", None))
+                # หากมีข้อความ Dashboard เก่าหลงเหลืออยู่ ให้ลบทิ้งทันทีเพื่อไม่ให้ซ้อนกัน 2 อัน
+                for old_mid in old_mids:
+                    if old_mid and old_mid != new_msg.id:
+                        try:
+                            old_m = await channel.fetch_message(old_mid)
+                            await old_m.delete()
+                        except Exception:
+                            pass
     except Exception as e:
         log(f"ส่งรายงานพลาด: {e}", RED)
 
@@ -3890,11 +4080,13 @@ class Monitor:
         if self.use_discord and not self.discord_dashboard_refresh.is_running():
             self.discord_dashboard_refresh.start()
 
+        _, dpi_changed = await ensure_display_800dp_async(self.cfg, DEFAULT_TARGET_SW_DP)
         init_probe = await abatch_root(_build_health_commands(self.cfg, False), timeout=15)
         fg_ok, _ = _is_roblox_foreground(init_probe)
-        if not init_probe.get("pidof", "").strip() or not fg_ok:
+        if dpi_changed or not init_probe.get("pidof", "").strip() or not fg_ok:
+            reason_init = "ปรับจอ 800dp แล้วเข้าแมพใหม่" if dpi_changed else "เริ่มระบบครั้งแรก"
             log("เปิดเกมเข้าแมพครั้งแรก...", CYAN, force_redraw=True)
-            spawn(do_rejoin(channel, "✅ เข้าแมพครั้งแรกเรียบร้อย", "เริ่มระบบครั้งแรก", force=True))
+            spawn(do_rejoin(channel, "✅ เข้าแมพครั้งแรกเรียบร้อย", reason_init, force=True))
 
     def _register_events(self):
         bot = self.bot
@@ -3925,13 +4117,13 @@ class Monitor:
 
             channel = monitor.get_channel()
             if channel:
-                # ลบประกาศอัปเดตค้างจากเวอร์ชันเก่า เฉพาะข้อความของบอทตัวนี้
-                await cleanup_legacy_update_notices(channel, bot.user.id)
+                # ลบ Dashboard เก่าและแจ้งเตือนค้างทั้งหมดของบอทตัวนี้ก่อนส่งอันใหม่ล่าสุด
+                await cleanup_previous_bot_messages(channel, bot.user.id)
                 start_msg = "🟢 เริ่มเดินระบบเฝ้าจอ Auto Rejoin แล้ว!"
                 note = STATE.pop("update_note", "")
                 if note:
                     start_msg += f"\n🔄 {note}"
-                await send_bot_report(channel, start_msg)
+                await send_bot_report(channel, start_msg, True)
             else:
                 log("⚠️ หา Channel ไม่เจอ", RED)
 
@@ -4111,6 +4303,14 @@ def _menu_3_start_bot_impl(cfg):
         time.sleep(3)
         return
     ui_ok("root พร้อมใช้งาน")
+    if cfg_get(cfg, "auto_800dp"):
+        ok_dp, changed_dp, detail_dp, _ = ensure_display_800dp_sync(DEFAULT_TARGET_SW_DP)
+        if ok_dp:
+            ui_ok(f"ตรวจสอบหน้าจอ: {detail_dp}")
+            if changed_dp:
+                add_history("Auto 800dp (Startup)", detail_dp)
+        else:
+            ui_warn(f"ตรวจสอบขนาดจอ {DEFAULT_TARGET_SW_DP}dp ไม่สำเร็จ: {detail_dp}")
     time.sleep(1.2)
 
     monitor = Monitor(cfg, use_discord)
@@ -4554,7 +4754,7 @@ def menu_s_one_click_setup(cfg=None):
             _menu_item("1", f"ตั้งจอ {DEFAULT_TARGET_SW_DP} dp + เปิดระบบบูตอัตโนมัติ", C_OK, hint="แนะนำ"),
             _menu_item("2", f"ครบจบในปุ่มเดียว (จอ {DEFAULT_TARGET_SW_DP} dp + แมพ Preset + บูต + เริ่มบอท)", C_OK),
             b_row(""),
-            _menu_item("3", "ใช้เฉพาะแมพ Preset อย่างเดียว", hint=f"Place ID {PRESET_PLACE_ID}"),
+            _menu_item("3", "ใช้เฉพาะแมพ Anime Adventure", hint=PRESET_PLACE_ID),
             _menu_item("4", "กำหนดเลขความกว้างจอ (dp) เอง"),
             _menu_item("5", "คืนค่าขนาดจอกลับเป็นปกติ", C_WARN, hint="กลับเป็น ~360 dp"),
             b_row(""),
@@ -4575,7 +4775,10 @@ def menu_s_one_click_setup(cfg=None):
                 ui_err(summary)
                 pause_enter()
                 continue
+            cfg["auto_800dp"] = True
+            save_config(cfg)
             ui_ok(summary)
+            ui_ok(f"เปิดระบบเช็คจอ {DEFAULT_TARGET_SW_DP} dp อัตโนมัติทุกครั้งก่อน Rejoin แล้ว")
             add_history("1-Click Setup", summary)
             ui_info("กำลังตั้งค่าระบบเปิดบอทอัตโนมัติเมื่อเปิดเครื่อง...")
             run_boot_setup_auto()
@@ -4595,8 +4798,9 @@ def menu_s_one_click_setup(cfg=None):
                 ui_warn(f"ปรับขนาดจอไม่สำเร็จ: {summary_dp}")
             cfg["place_id"] = PRESET_PLACE_ID
             cfg["auto_update"] = True
+            cfg["auto_800dp"] = True
             save_config(cfg)
-            ui_ok(f"ตั้งค่าแมพ Preset ({PRESET_PLACE_ID}) เรียบร้อย")
+            ui_ok(f"ตั้งค่าแมพ {format_map_label(PRESET_PLACE_ID)} เรียบร้อย")
             run_boot_setup_auto()
             time.sleep(1.2)
             menu_3_start_bot(cfg)
@@ -4604,7 +4808,7 @@ def menu_s_one_click_setup(cfg=None):
         elif c == "3":
             cfg["place_id"] = PRESET_PLACE_ID
             save_config(cfg)
-            ui_ok(f"ตั้งค่า Place ID เป็น {PRESET_PLACE_ID} เรียบร้อย")
+            ui_ok(f"ตั้งค่าแมพเป็น {format_map_label(PRESET_PLACE_ID)} เรียบร้อย")
             time.sleep(1.2)
             return
         elif c == "4":
@@ -4619,6 +4823,8 @@ def menu_s_one_click_setup(cfg=None):
                 continue
             ok, summary, _ = apply_one_click_device_setup(int(val))
             if ok:
+                cfg["auto_800dp"] = (int(val) == DEFAULT_TARGET_SW_DP)
+                save_config(cfg)
                 ui_ok(summary)
                 add_history("1-Click Custom DP", summary)
                 run_boot_setup_auto()
@@ -4634,6 +4840,9 @@ def menu_s_one_click_setup(cfg=None):
             ok, msg, _ = reset_display_smallest_width()
             (ui_ok if ok else ui_err)(msg)
             if ok:
+                cfg["auto_800dp"] = False
+                save_config(cfg)
+                ui_info("ปิดการบังคับจอ 800 dp อัตโนมัติชั่วคราวแล้ว (เปิดใหม่ได้ที่ตัวเลือก 1)")
                 add_history("Reset Display DP", msg)
             pause_enter()
         elif c == "0" or not c:
