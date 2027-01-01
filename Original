@@ -149,7 +149,7 @@ REJOIN_HARD_TIMEOUT_EXTRA = 150
 FATAL_CONFIRM = 3
 FATAL_RETRY_SECONDS = 1800
 KEY_PANEL_CONFIRM = 2
-BOT_VERSION = "2.2.0"
+BOT_VERSION = "2.3.0"
 MSG_TTL = 60  # ทุกข้อความที่บอทส่งจะถูกลบอัตโนมัติภายใน 60 วินาที
 CONFIRM_MSG_TTL = 180  # ข้อความยืนยันปุ่มอันตรายให้เวลาอ่านและรันคำสั่งนานขึ้น
 DEFAULT_TARGET_SW_DP = 800  # ค่า Smallest Width (dp) สำหรับ 1-Click Setting
@@ -526,7 +526,7 @@ def _term_size():
 
 def _bw():
     cols, _ = _term_size()
-    return max(32, min(cols - 2, 56))
+    return max(36, min(cols - 2, 58))
 
 def b_top(title=""):
     bw = _bw()
@@ -1866,21 +1866,17 @@ def _menu_item(key, text, style="", hint=""):
     elif style == C_WARN:
         k = f"{C_WARN}[{key}]{RESET}"
         body = f"{C_WARN}{text}{RESET}"
+    elif style == C_ERR:
+        k = f"{C_ERR}[{key}]{RESET}"
+        body = f"{C_ERR}{text}{RESET}"
     elif style == C_DIM:
         k = f"{C_DIM}[{key}]{RESET}"
         body = f"{C_DIM}{text}{RESET}"
     else:
         k = f"{C_ACC}[{key}]{RESET}"
-        body = f"{C_TXT}{text}{RESET}"
-    tail = f"  {C_DIM}· {hint}{RESET}" if hint else ""
-    return b_row(f" {k} {body}{tail}")
-
-def _menu_pair(k1, t1, k2, t2):
-    col_w = max(18, (_bw() - 6) // 2)
-    left = f" {C_ACC}[{k1}]{RESET} {C_TXT}{t1}{RESET}"
-    pad = max(1, col_w - vlen(left))
-    right = f"{C_ACC}[{k2}]{RESET} {C_TXT}{t2}{RESET}"
-    return b_row(left + " " * pad + right)
+        body = f"{C_VAL}{text}{RESET}"
+    tail = f"  {C_DIM}({hint}){RESET}" if hint else ""
+    return b_row(f" {k}  {body}{tail}")
 
 def print_ui(cfg):
     fix_tty()
@@ -1890,42 +1886,45 @@ def print_ui(cfg):
 
     place = cfg.get('place_id') or ""
     has_place = bool(place)
-    place_v = f"{C_VAL}{trim_visible(place, 16)}{RESET}" if place else f"{C_ERR}ยังไม่ตั้งค่า{RESET}"
+    vip_tag = " + VIP" if cfg.get('vip_link_code') else ""
+    if has_place:
+        place_v = f"{C_OK}●{RESET} {C_VAL}{trim_visible(place, 18)}{RESET}{C_DIM}{vip_tag}{RESET}"
+    else:
+        place_v = f"{C_ERR}● ยังไม่ได้ตั้งค่า{RESET} {C_DIM}(กด 2 หรือ 3){RESET}"
+
     n_users = len(cfg.get('allowed_users', []))
     if dc:
-        dc_v = f"{C_OK}Discord ({n_users} คน){RESET}"
+        dc_v = f"{C_OK}● เชื่อมต่อแล้ว{RESET} {C_DIM}({n_users} ผู้ควบคุม){RESET}"
+    elif len(missing) < 3:
+        dc_v = f"{C_WARN}● ตั้งไม่ครบ{RESET} {C_DIM}(ขาด {', '.join(missing)}){RESET}"
     else:
-        dc_v = f"{C_WARN}Local{RESET}"
-    key_v = (f"{C_OK}{max(15, int(cfg_get(cfg, 'key_alert_seconds')))}s{RESET}"
-             if cfg_get(cfg, 'key_alert_enabled') else f"{C_DIM}ปิด{RESET}")
+        dc_v = f"{C_DIM}○ โหมดในเครื่อง (ไม่ใช้ Discord){RESET}"
+
+    boot_on = boot_script_installed()
+    boot_v = f"{C_OK}● เปิดใช้งานแล้ว{RESET}" if boot_on else f"{C_DIM}○ ปิดอยู่{RESET}"
 
     left = f"{C_ACC}◆{RESET} {gradient('ROBLOX AUTO BOT')} {C_DIM}v{BOT_VERSION}{RESET}"
-    right = badge("● พร้อม", 78) if has_place else badge("▲ ตั้งค่า", 215)
+    right = badge("พร้อมใช้งาน", 78) if has_place else badge("รอตั้งค่า", 215)
     gap = max(1, inner - vlen(left) - vlen(right))
 
     L = [
         "\033[2J\033[H",
         b_top(),
         b_row(left + " " * gap + right),
-        b_row(f"{C_LBL}แมพ{RESET} {place_v}  {C_DIM}│{RESET}  {dc_v}  {C_DIM}│{RESET}  {C_LBL}Key{RESET} {key_v}"),
-    ]
-    if not dc and len(missing) < 3:
-        L.append(b_row(f"{C_WARN}▲ ขาด: {', '.join(missing)}{RESET}"))
-
-    L += [
-        b_sep("เริ่มใช้งาน"),
-        _menu_item("3", "เริ่มเฝ้าจอ & Auto Rejoin", C_OK),
-        _menu_item("4", "Preset แมพ", hint=f"Place ID {PRESET_PLACE_ID}"),
-        _menu_item("S", "1-Click ตั้งค่าเครื่อง + บูต", C_OK, hint=f"Dev + {DEFAULT_TARGET_SW_DP}dp → B"),
-        b_sep("ตั้งค่า"),
-        _menu_item("1", "ตั้งค่าแมพ", hint="Place ID / VIP"),
-        _menu_item("2", "ตั้งค่า Discord Bot", hint="Token / ห้อง"),
-        _menu_item("6", "ตรวจเครื่องค้าง"),
-        _menu_item("B", "บูตอัตโนมัติ", hint="Termux:Boot" if dc else "ตั้ง Discord ก่อน"),
-        b_sep("เครื่องมือ"),
-        _menu_pair("5", "ดู Log ล่าสุด", "7", "ที่เก็บไฟล์"),
-        _menu_pair("9", "ส่งข้อความ DC", "8", "รีสตาร์ตเครื่อง"),
-        _menu_item("K", "หยุด Termux:Boot ที่ค้างอยู่", C_WARN),
+        b_sep("สถานะปัจจุบัน"),
+        b_row(kv("แมพเกม", place_v, lw=12)),
+        b_row(kv("Discord", dc_v, lw=12)),
+        b_row(kv("เปิดตอนบูต", boot_v, lw=12)),
+        b_sep("เมนูหลัก"),
+        b_row(""),
+        _menu_item("1", "เริ่มเดินบอท", C_OK if has_place else "", hint="เฝ้าจอ & รีจอยอัตโนมัติ"),
+        _menu_item("2", "ตั้งค่าด่วน 1-Click", C_OK, hint=f"จอ {DEFAULT_TARGET_SW_DP}dp / แมพด่วน / บูต"),
+        b_row(""),
+        _menu_item("3", "ตั้งค่าแมพเกม", hint="ใส่เลขแมพ หรือ ลิงก์ VIP"),
+        _menu_item("4", "ตั้งค่า Discord Bot", hint="ใส่ Token และห้องแจ้งเตือน"),
+        _menu_item("5", "ตั้งค่าเปิดบอทอัตโนมัติ", hint="ทำงานเองเมื่อเปิดเครื่อง"),
+        _menu_item("6", "เครื่องมือเพิ่มเติม", hint="ดู Log / แก้ค้าง / รีสตาร์ต"),
+        b_row(""),
         _menu_item("0", "ออกจากโปรแกรม", C_DIM),
         b_bot(),
         "",
@@ -2030,7 +2029,7 @@ def menu_4_preset_bot(cfg):
                 else:
                     ui_warn(f"ติดตั้ง Termux:Boot ไม่สำเร็จ: {boot_info}")
             else:
-                ui_warn("ข้ามการติดตั้ง Termux:Boot (ยังไม่ได้ตั้งค่า Discord ในเมนู 2)")
+                ui_warn("ข้ามการติดตั้ง Termux:Boot (ยังไม่ได้ตั้งค่า Discord ในเมนู 4)")
             time.sleep(1.2)
             menu_3_start_bot(cfg)
             return
@@ -2056,7 +2055,7 @@ def menu_4_preset_bot(cfg):
                 else:
                     ui_warn(f"ติดตั้ง Termux:Boot ไม่สำเร็จ: {boot_info}")
             else:
-                ui_warn("ข้ามการติดตั้ง Termux:Boot (ยังไม่ได้ตั้งค่า Discord ในเมนู 2)")
+                ui_warn("ข้ามการติดตั้ง Termux:Boot (ยังไม่ได้ตั้งค่า Discord ในเมนู 4)")
             time.sleep(1.2)
             menu_3_start_bot(cfg)
             return
@@ -2367,14 +2366,14 @@ def send_message_standalone(cfg, text, mention=False):
     except Exception as e:
         return False, f"ส่งไม่สำเร็จ: {type(e).__name__}: {e}"
     if sent <= 0:
-        return False, "ส่งไม่สำเร็จ (ดูรายละเอียดใน Log เมนู 5)"
+        return False, "ส่งไม่สำเร็จ (ดูรายละเอียดในเมนู 6 > ดู Log)"
     return True, f"ส่งแล้ว {sent} ข้อความ"
 
 def menu_9_send_message(cfg):
     ui_screen("ส่งข้อความไป Discord", "ส่งผ่านบอทเข้าห้องที่ตั้งค่าไว้ (ไม่ต้องรันระบบเฝ้าจอ)")
     miss = discord_missing_items(cfg)
     if miss:
-        ui_err(f"ตั้งค่า Discord ไม่ครบ (ขาด: {', '.join(miss)}) — ไปที่เมนู 2 ก่อน")
+        ui_err(f"ตั้งค่า Discord ไม่ครบ (ขาด: {', '.join(miss)}) — ไปที่เมนู 4 ก่อน")
         pause_enter()
         return
     text = ask("ข้อความ", " (พิมพ์ \\n = ขึ้นบรรทัดใหม่ / Enter ว่าง = ยกเลิก)")
@@ -3321,7 +3320,7 @@ class ActionMenuView(discord.ui.View):
         except Exception as e:
             logger.error("btn_history error:\n%s", traceback.format_exc())
             log(f"❌ เปิดประวัติไม่สำเร็จ: {e!r}", RED)
-            msg = f"❌ เปิดประวัติไม่สำเร็จ: `{type(e).__name__}` (ดูรายละเอียดใน Log เมนู 5)"
+            msg = f"❌ เปิดประวัติไม่สำเร็จ: `{type(e).__name__}` (ดูรายละเอียดใน Log)"
             try:
                 if interaction.response.is_done():
                     await _followup_send_ttl(interaction, msg, ephemeral=True)
@@ -4090,7 +4089,7 @@ class Monitor:
 def _menu_3_start_bot_impl(cfg):
     ui_screen("เริ่มระบบเฝ้าจอ", "ตรวจความพร้อมก่อนเริ่มทำงาน")
     if not cfg['place_id']:
-        ui_err("ยังไม่ได้ตั้งค่า Place ID — ไปที่เมนู 1 ก่อน")
+        ui_err("ยังไม่ได้ตั้งค่าแมพ (Place ID) — กดเมนู 2 หรือ 3 เพื่อตั้งค่าก่อน")
         time.sleep(2)
         return
     ui_ok(f"Place ID: {cfg['place_id']}")
@@ -4386,7 +4385,7 @@ def get_termux_boot_status():
 
 def install_boot_script():
     if not discord_configured(load_config()):
-        return False, "ต้องตั้งค่า Discord Bot ให้ครบก่อน (เมนู 2) เพื่อให้สั่งหยุดบูตจาก Discord ได้"
+        return False, "ต้องตั้งค่า Discord Bot ให้ครบก่อน (เมนู 4) เพื่อให้สั่งหยุดบูตจาก Discord ได้"
     home = os.path.expanduser("~")
     try:
         os.makedirs(BOOT_DIR, mode=0o700, exist_ok=True)
@@ -4504,7 +4503,7 @@ def menu_k_kill_boot():
         for item in killed:
             ui_ok(f"หยุดแล้ว: {item}")
         add_history("Kill Stale Boot", ", ".join(killed))
-        ui_ok("เคลียร์โปรเซสค้างเรียบร้อย — พร้อมเริ่มใช้งานใหม่จากเมนู 3")
+        ui_ok("เคลียร์โปรเซสค้างเรียบร้อย — พร้อมเริ่มเดินบอทได้จากเมนู 1")
     else:
         ui_info("ไม่พบโปรเซส Termux:Boot หรือบอทที่ค้างอยู่")
     pause_enter()
@@ -4517,7 +4516,7 @@ def run_boot_setup_auto():
     if not discord_configured(CFG):
         miss = discord_missing_items(CFG)
         ui_warn(f"ยังไม่สามารถติดตั้ง Termux:Boot อัตโนมัติได้ เพราะตั้งค่า Discord ยังไม่ครบ (ขาด: {', '.join(miss)})")
-        ui_info("กรุณาตั้งค่า Discord ในเมนู 2 ก่อน แล้วกด S หรือ B อีกครั้ง")
+        ui_info("กรุณาตั้งค่า Discord ในเมนู 4 ก่อน แล้วกลับมาทำซ้ำอีกครั้ง")
         return False
     app = termux_boot_app_installed()
     if app:
@@ -4532,44 +4531,45 @@ def run_boot_setup_auto():
     ui_err(f"ติดตั้งสคริปต์ Termux:Boot ไม่สำเร็จ: {info}")
     return False
 
-def menu_s_one_click_setup():
+def menu_s_one_click_setup(cfg=None):
+    if cfg is None:
+        cfg = CFG
     while True:
-        ui_screen(
-            "1-Click Device Setting & Boot",
-            f"เปิดโหมดนักพัฒนา + ปรับ Smallest width เป็น {DEFAULT_TARGET_SW_DP} dp ผ่าน Root แล้วเริ่มตั้งค่าบูต (B)",
-        )
-        if not has_root():
-            ui_err("ไม่พบสิทธิ์ root (su) — ฟีเจอร์นี้ต้องใช้เครื่องที่ผ่านการ root แล้ว")
-            pause_enter()
-            return
-
-        metrics = get_display_metrics_root()
-        res_txt = f"{metrics['width']}x{metrics['height']}" if metrics.get("width") else "ไม่ทราบ"
-        sw_txt = f"{metrics['current_sw_dp']} dp ({metrics['current_dpi']} dpi)" if metrics.get("current_sw_dp") else "ไม่ทราบ"
-        phys_txt = f"{metrics['physical_sw_dp']} dp ({metrics['physical_dpi']} dpi)" if metrics.get("physical_sw_dp") else "-"
-        dev_txt = f"{C_OK}เปิดอยู่{RESET}" if metrics.get("dev_enabled") else f"{C_WARN}ปิดอยู่{RESET}"
-        boot_st = get_termux_boot_status()
-        boot_txt = f"{C_OK}ติดตั้งแล้ว{RESET}" if boot_st["script"] else f"{C_WARN}ยังไม่ติดตั้ง{RESET}"
+        fix_tty()
+        sys.stdout.write("\033[2J\033[H")
+        has_r = has_root()
+        metrics = get_display_metrics_root() if has_r else {}
+        sw_now = f"{metrics['current_sw_dp']} dp" if metrics.get("current_sw_dp") else ("ต้องใช้ Root" if not has_r else "ไม่ทราบ")
+        phys_sw = f"ค่าเดิม {metrics['physical_sw_dp']} dp" if metrics.get("physical_sw_dp") else ""
+        dev_txt = f"{C_OK}เปิดแล้ว{RESET}" if metrics.get("dev_enabled") else f"{C_WARN}ยังไม่เปิด{RESET}"
+        boot_txt = f"{C_OK}เปิดแล้ว{RESET}" if boot_script_installed() else f"{C_DIM}ยังไม่เปิด{RESET}"
 
         rows = [
-            b_top("สถานะเครื่องปัจจุบัน"),
-            b_row(kv("ขนาดจอ", f"{C_VAL}{res_txt}{RESET}")),
-            b_row(kv("ความกว้างตอนนี้", f"{C_VAL}{sw_txt}{RESET} {C_DIM}(ค่าเดิม {phys_txt}){RESET}")),
-            b_row(kv("โหมดนักพัฒนา", dev_txt)),
-            b_row(kv("Termux:Boot", boot_txt)),
-            b_sep("เลือกคำสั่ง 1-Click"),
-            _menu_item("1", f"1-Click เต็มรูปแบบ (เปิด Dev + {DEFAULT_TARGET_SW_DP} dp + ติดตั้ง Boot B อัตโนมัติ)", C_OK),
-            _menu_item("2", f"เปิด Dev + ปรับจอ {DEFAULT_TARGET_SW_DP} dp แล้วเข้าหน้าเมนู B ด้วยตัวเอง"),
-            _menu_item("3", "กำหนดค่า Smallest width (dp) เอง + ติดตั้ง Boot B"),
-            _menu_item("4", "คืนค่าหน้าจอกลับเป็นค่าเดิมของเครื่อง (Reset ~360 dp)", C_WARN),
-            _menu_item("0", "กลับเมนูหลัก", C_DIM),
+            b_top("เมนู 2 · ตั้งค่าด่วน 1-Click"),
+            b_row(kv("ขนาดจอตอนนี้", f"{C_VAL}{sw_now}{RESET} {C_DIM}{phys_sw}{RESET}", lw=14)),
+            b_row(kv("โหมดนักพัฒนา", dev_txt, lw=14)),
+            b_row(kv("เปิดบอทตอนบูต", boot_txt, lw=14)),
+            b_sep("เลือกรูปแบบที่ต้องการ"),
+            b_row(""),
+            _menu_item("1", f"ตั้งจอ {DEFAULT_TARGET_SW_DP} dp + เปิดระบบบูตอัตโนมัติ", C_OK, hint="แนะนำ"),
+            _menu_item("2", f"ครบจบในปุ่มเดียว (จอ {DEFAULT_TARGET_SW_DP} dp + แมพ Preset + บูต + เริ่มบอท)", C_OK),
+            b_row(""),
+            _menu_item("3", "ใช้เฉพาะแมพ Preset อย่างเดียว", hint=f"Place ID {PRESET_PLACE_ID}"),
+            _menu_item("4", "กำหนดเลขความกว้างจอ (dp) เอง"),
+            _menu_item("5", "คืนค่าขนาดจอกลับเป็นปกติ", C_WARN, hint="กลับเป็น ~360 dp"),
+            b_row(""),
+            _menu_item("0", "กลับหน้าเมนูหลัก", C_DIM),
             b_bot(),
             "",
         ]
         _out(*rows)
-        c = ask("เลือกตัวเลือก", " [1-4/0]")
+        c = ask("พิมพ์ตัวเลข", " [1-5 หรือ 0]")
         if c == "1":
-            ui_info(f"กำลังเปิด Developer Options และปรับ Smallest width → {DEFAULT_TARGET_SW_DP} dp...")
+            if not has_r:
+                ui_err("ไม่พบสิทธิ์ Root (su) — กรุณาอนุญาตสิทธิ์ Root ให้แอป Termux ก่อน")
+                pause_enter()
+                continue
+            ui_info(f"กำลังเปิดโหมดนักพัฒนา และปรับความกว้างจอเป็น {DEFAULT_TARGET_SW_DP} dp...")
             ok, summary, _ = apply_one_click_device_setup(DEFAULT_TARGET_SW_DP)
             if not ok:
                 ui_err(summary)
@@ -4577,30 +4577,47 @@ def menu_s_one_click_setup():
                 continue
             ui_ok(summary)
             add_history("1-Click Setup", summary)
-            ui_info("กำลังดำเนินการขั้นตอนฟังก์ชัน B (Termux:Boot) ต่อทันที...")
+            ui_info("กำลังตั้งค่าระบบเปิดบอทอัตโนมัติเมื่อเปิดเครื่อง...")
             run_boot_setup_auto()
             pause_enter()
             return
         elif c == "2":
-            ui_info(f"กำลังเปิด Developer Options และปรับ Smallest width → {DEFAULT_TARGET_SW_DP} dp...")
-            ok, summary, _ = apply_one_click_device_setup(DEFAULT_TARGET_SW_DP)
-            if not ok:
-                ui_err(summary)
+            if not has_r:
+                ui_err("ไม่พบสิทธิ์ Root (su) — กรุณาอนุญาตสิทธิ์ Root ให้แอป Termux ก่อน")
                 pause_enter()
                 continue
-            ui_ok(summary)
-            add_history("1-Click Setup", summary)
+            ui_info(f"กำลังเปิดโหมดนักพัฒนา และปรับความกว้างจอเป็น {DEFAULT_TARGET_SW_DP} dp...")
+            ok_dp, summary_dp, _ = apply_one_click_device_setup(DEFAULT_TARGET_SW_DP)
+            if ok_dp:
+                ui_ok(summary_dp)
+                add_history("1-Click Setup", summary_dp)
+            else:
+                ui_warn(f"ปรับขนาดจอไม่สำเร็จ: {summary_dp}")
+            cfg["place_id"] = PRESET_PLACE_ID
+            cfg["auto_update"] = True
+            save_config(cfg)
+            ui_ok(f"ตั้งค่าแมพ Preset ({PRESET_PLACE_ID}) เรียบร้อย")
+            run_boot_setup_auto()
             time.sleep(1.2)
-            menu_b_boot()
+            menu_3_start_bot(cfg)
             return
         elif c == "3":
-            val = ask("ใส่ค่า Smallest width (dp) ที่ต้องการ", f" [320-1600, ค่าแนะนำ {DEFAULT_TARGET_SW_DP}]")
+            cfg["place_id"] = PRESET_PLACE_ID
+            save_config(cfg)
+            ui_ok(f"ตั้งค่า Place ID เป็น {PRESET_PLACE_ID} เรียบร้อย")
+            time.sleep(1.2)
+            return
+        elif c == "4":
+            if not has_r:
+                ui_err("ไม่พบสิทธิ์ Root (su)")
+                pause_enter()
+                continue
+            val = ask("ใส่ค่าความกว้างจอ (dp) ที่ต้องการ", f" [320-1600, แนะนำ {DEFAULT_TARGET_SW_DP}]")
             if not val.isdigit() or not (320 <= int(val) <= 1600):
                 ui_err("กรุณาใส่ตัวเลขระหว่าง 320 ถึง 1600")
                 time.sleep(1.5)
                 continue
-            target = int(val)
-            ok, summary, _ = apply_one_click_device_setup(target)
+            ok, summary, _ = apply_one_click_device_setup(int(val))
             if ok:
                 ui_ok(summary)
                 add_history("1-Click Custom DP", summary)
@@ -4609,14 +4626,56 @@ def menu_s_one_click_setup():
                 ui_err(summary)
             pause_enter()
             return
-        elif c == "4":
+        elif c == "5":
+            if not has_r:
+                ui_err("ไม่พบสิทธิ์ Root (su)")
+                pause_enter()
+                continue
             ok, msg, _ = reset_display_smallest_width()
+            (ui_ok if ok else ui_err)(msg)
             if ok:
-                ui_ok(msg)
                 add_history("Reset Display DP", msg)
-            else:
-                ui_err(msg)
             pause_enter()
+        elif c == "0" or not c:
+            return
+        else:
+            ui_err(f"ไม่มีตัวเลือก '{c}'")
+            time.sleep(1)
+
+def menu_tools_more(cfg):
+    while True:
+        fix_tty()
+        sys.stdout.write("\033[2J\033[H")
+        pf_on = "เปิดอยู่" if cfg_get(cfg, "phone_freeze_enabled") else "ปิดอยู่"
+        rows = [
+            b_top("เมนู 6 · เครื่องมือเพิ่มเติม"),
+            b_row(""),
+            _menu_item("1", "ดูบันทึกการทำงานล่าสุด (Log)"),
+            _menu_item("2", "ตั้งค่าระบบตรวจจับเครื่องค้าง", hint=pf_on),
+            _menu_item("3", "ดูตำแหน่งที่เก็บไฟล์ข้อมูล"),
+            _menu_item("4", "ทดสอบส่งข้อความเข้าห้อง Discord"),
+            b_row(""),
+            _menu_item("5", "เคลียร์บอทเบื้องหลังที่ค้างอยู่ (หยุด Boot เดิม)", C_WARN),
+            _menu_item("6", "รีสตาร์ตเครื่องมือถือทันที", C_ERR),
+            b_row(""),
+            _menu_item("0", "กลับหน้าเมนูหลัก", C_DIM),
+            b_bot(),
+            "",
+        ]
+        _out(*rows)
+        c = ask("พิมพ์ตัวเลข", " [1-6 หรือ 0]")
+        if c == "1":
+            menu_5_log()
+        elif c == "2":
+            menu_6_phone_freeze(cfg)
+        elif c == "3":
+            menu_7_storage()
+        elif c == "4":
+            menu_9_send_message(cfg)
+        elif c == "5":
+            menu_k_kill_boot()
+        elif c == "6":
+            menu_8_reboot()
         elif c == "0" or not c:
             return
         else:
@@ -4626,7 +4685,7 @@ def menu_s_one_click_setup():
 def menu_b_boot():
     ui_screen("เริ่มอัตโนมัติตอนเปิดเครื่อง", "ใช้แอป Termux:Boot เปิดบอทเองหลังรีสตาร์ต")
     if not discord_configured(CFG):
-        ui_err("ใช้เมนูนี้ไม่ได้: ต้องตั้งค่า Discord Bot ให้ครบก่อน (เมนู 2)")
+        ui_err("ใช้เมนูนี้ไม่ได้: ต้องตั้งค่า Discord Bot ให้ครบก่อน (เมนู 4)")
         ui_info("เพื่อให้สั่งหยุดบูตอัตโนมัติจาก Discord ได้เสมอ (ปุ่ม 🛑 หยุด Boot)")
         pause_enter()
         return
@@ -4754,36 +4813,26 @@ def main():
     try:
         while True:
             print_ui(CFG)
-            choice = ask("เลือกเมนู", " [0-9/S/B/K]")
+            choice = ask("พิมพ์เลขเมนู", " [1-6 หรือ 0]")
             if choice == "1":
-                menu_1_set_map(CFG)
-            elif choice == "2":
-                menu_2_set_bot(CFG)
-            elif choice == "3":
                 menu_3_start_bot(CFG)
+            elif choice == "2" or choice.lower() == "s":
+                menu_s_one_click_setup(CFG)
+            elif choice == "3":
+                menu_1_set_map(CFG)
             elif choice == "4":
-                menu_4_preset_bot(CFG)
-            elif choice == "5":
-                menu_5_log()
-            elif choice == "6":
-                menu_6_phone_freeze(CFG)
-            elif choice == "7":
-                menu_7_storage()
-            elif choice == "8":
-                menu_8_reboot()
-            elif choice == "9":
-                menu_9_send_message(CFG)
-            elif choice.lower() == "s":
-                menu_s_one_click_setup()
-            elif choice.lower() == "b":
+                menu_2_set_bot(CFG)
+            elif choice == "5" or choice.lower() == "b":
                 menu_b_boot()
+            elif choice == "6":
+                menu_tools_more(CFG)
             elif choice.lower() == "k":
                 menu_k_kill_boot()
             elif choice == "0":
                 sys.exit(0)
             elif choice:
-                ui_err(f"ไม่มีเมนู '{choice}'")
-                time.sleep(1)
+                ui_err(f"ไม่มีเมนู '{choice}' — กรุณาพิมพ์เลข 1 ถึง 6 หรือ 0")
+                time.sleep(1.2)
     except KeyboardInterrupt:
         fix_tty()
         _out("", f"  {C_ACC}👋 ออกจากโปรแกรม{RESET}")
