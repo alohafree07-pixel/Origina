@@ -25,6 +25,7 @@ import atexit
 import zlib
 import struct
 import base64
+import ssl
 import urllib.error
 import urllib.request
 from html import unescape as html_unescape
@@ -154,7 +155,7 @@ REJOIN_HARD_TIMEOUT_EXTRA = 150
 FATAL_CONFIRM = 3
 FATAL_RETRY_SECONDS = 1800
 KEY_PANEL_CONFIRM = 2
-BOT_VERSION = "2.7.4"
+BOT_VERSION = "2.8.0"
 MSG_TTL = 60  # ทุกข้อความที่บอทส่งจะถูกลบอัตโนมัติภายใน 60 วินาที
 CONFIRM_MSG_TTL = 180  # ข้อความยืนยันปุ่มอันตรายให้เวลาอ่านและรันคำสั่งนานขึ้น
 DEFAULT_TARGET_SW_DP = 800  # ค่า Smallest Width (dp) สำหรับ 1-Click Setting
@@ -228,6 +229,8 @@ DEFAULT_CONFIG = {
     "auto_800dp": True,
     "lua_hb_enabled": True,
     "lua_hb_stale_seconds": 45,
+    "lobby_max_idle_minutes": 0.0,
+    "update_sha256": "",
 }
 
 def cfg_get(cfg, key):
@@ -283,7 +286,8 @@ STATE = {
     "lua_hb_reported": False,
     "lua_hb_reported_place": "",
     "last_hb_push": 0.0,
-    "sys_metrics": {},
+    "lobby_since": 0.0,
+    "presence_flip": 0,
 }
 BG_TASKS = set()
 REJOIN_HISTORY = []
@@ -2083,7 +2087,15 @@ def update_and_check_lua_heartbeat(cfg, probe, in_grace=False):
             STATE["lua_hb_user"] = hb["user"]
             STATE["lua_hb_place"] = hb["place_id"]
             STATE["lua_hb_data"] = hb
-            if not in_grace and hb["place_id"] in ("0", ""):
+            cfg_pid = str(cfg.get("place_id") or "").strip()
+            cur_pid = str(hb["place_id"] or "").strip()
+            in_main_lobby = bool(cfg_pid and cur_pid == cfg_pid and not hb.get("stage"))
+            if in_main_lobby:
+                if STATE.get("lobby_since", 0.0) <= 0:
+                    STATE["lobby_since"] = time.time()
+            else:
+                STATE["lobby_since"] = 0.0
+            if not in_grace and cur_pid in ("0", ""):
                 return False, REASON_LOBBY
             return True, "ปกติ (Lua Real-time)"
 
@@ -3030,6 +3042,7 @@ def reset_dash_state():
     DASH["last_img"] = None
 
 DASH_HOME_CACHE = os.path.join(os.path.expanduser("~"), ".rb_last_dash.json")
+PROFILE_SYNC_CACHE = os.path.join(os.path.expanduser("~"), ".rb_profile_sync.json")
 
 def _dash_candidate_files():
     out = []
@@ -3568,6 +3581,7 @@ async def do_rejoin(channel, done_message, reason="ไม่ระบุสา�
             STATE["lua_hb_place"] = ""
             STATE["lua_hb_data"] = {}
             STATE["lua_hb_reported"] = False
+            STATE["lobby_since"] = 0.0
             await delete_key_messages()
 
             try:
@@ -3644,7 +3658,8 @@ class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการต�
         self.inp_pid = discord.ui.TextInput(label='Place ID', default=str(cfg_get(CFG, 'place_id')), required=True)
         self.inp_sm = discord.ui.TextInput(label='รอบแคปหน้าจอ (นาที)', default=str(cfg_get(CFG, 'screenshot_minutes')), required=True)
         self.inp_auto_rejoin = discord.ui.TextInput(label='บังคับรีจอยอัตโนมัติ (ชั่วโมง, 0=ปิด)', default=str(cfg_get(CFG, 'auto_rejoin_hours')), required=True)
-        for item in (self.inp_pid, self.inp_sm, self.inp_auto_rejoin):
+        self.inp_lobby_idle = discord.ui.TextInput(label='ค้างหน้าล็อบบี้เกินกี่นาทีให้รีจอย (0=ปิด)', default=str(cfg_get(CFG, 'lobby_max_idle_minutes')), required=True)
+        for item in (self.inp_pid, self.inp_sm, self.inp_auto_rejoin, self.inp_lobby_idle):
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -3674,6 +3689,14 @@ class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการต�
         except ValueError:
             errors.append("บังคับรีจอย ≥ 0")
 
+        try:
+            lim = float(self.inp_lobby_idle.value)
+            if lim < 0 or (0 < lim < 2):
+                raise ValueError
+            updates["lobby_max_idle_minutes"] = lim
+        except ValueError:
+            errors.append("ค้างล็อบบี้ต้องเป็น 0 หรือ ≥ 2 นาที")
+
         if errors:
             return await interaction.response.send_message("❌ " + ", ".join(errors), ephemeral=True, delete_after=MSG_TTL)
 
@@ -3683,12 +3706,13 @@ class SettingsModal(discord.ui.Modal, title='⚙️ แก้ไขการต�
         new_arh = updates.get("auto_rejoin_hours", old_arh)
         if old_arh != new_arh:
             STATE["last_auto_rejoin"] = time.time()
+        STATE["lobby_since"] = 0.0
 
         CFG.update(updates)
         save_config(CFG)
         add_history("Settings", f"โดย {interaction.user.name}: " + ", ".join(f"{k}={v}" for k, v in updates.items()))
         await interaction.response.send_message(
-            f"✅ **อัปเดตการตั้งค่าสำเร็จ**\n🎮 Place ID: `{CFG['place_id']}`\n📸 รอบแคปจอ: `{CFG['screenshot_minutes']} นาที`\n⏰ บังคับรีจอย: `{CFG['auto_rejoin_hours']} ชม.`",
+            f"✅ **อัปเดตการตั้งค่าสำเร็จ**\n🎮 Place ID: `{CFG['place_id']}`\n📸 รอบแคปจอ: `{CFG['screenshot_minutes']} นาที`\n⏰ บังคับรีจอย: `{CFG['auto_rejoin_hours']} ชม.`\n🏠 กันค้างล็อบบี้: `{CFG['lobby_max_idle_minutes']} นาที`",
             ephemeral=True, delete_after=MSG_TTL)
         if interaction.channel:
             spawn(send_bot_report(interaction.channel, "⚙️ อัปเดตการตั้งค่าผ่าน Discord"))
@@ -3916,6 +3940,7 @@ def _apply_resume_state(actor_text=""):
     now = time.time()
     STATE["last_screenshot"] = now
     STATE["last_auto_rejoin"] = now
+    STATE["lobby_since"] = 0.0
     touch_heartbeat()
     add_history("Resume", actor_text or "เดินระบบต่อ")
     log("เดินระบบต่อ", GREEN, force_redraw=True)
@@ -4347,7 +4372,8 @@ class Monitor:
             "phone_pass_streak": 0,
             "lua_hb_active": False, "lua_hb_last_ts": 0.0,
             "lua_hb_fps": 0, "lua_hb_user": "", "lua_hb_place": "", "lua_hb_data": {},
-            "lua_hb_reported": False, "lua_hb_reported_place": "", "last_hb_push": 0.0, "sys_metrics": {},
+            "lua_hb_reported": False, "lua_hb_reported_place": "", "last_hb_push": 0.0,
+            "lobby_since": 0.0, "presence_flip": 0,
             "mode_discord": self.use_discord, "session_start": now,
         })
         reset_dash_state()
@@ -4423,9 +4449,10 @@ class Monitor:
         suspicious = (STATE.get("hang_count", 0) > 0 or STATE.get("bg_count", 0) > 0
                       or STATE.get("key_hits", 0) > 0
                       or (not hb_alive and STATE.get("frozen_count", 0) > 0))
-        # เมื่อ Lua Heartbeat ทำงานอยู่แล้ว ไม่ต้องรัน uiautomator dump ตามรอบปกติ ลดภาระเครื่องมหาศาล
+        # เมื่อ Lua Heartbeat ทำงานปกติ งด uiautomator dump และผ่อนการดึง screencap ดิบลงเหลือทุก 8 รอบ (~2 นาที) ลดภาระ RAM/CPU 4 เท่า
         want_ui = suspicious or ((not hb_alive) and (cycle % ui_n == 0))
-        want_screen = (cycle % screen_n == 0) or (key_on and STATE.get("key_hits", 0) > 0)
+        eff_screen_n = max(8, screen_n * 4) if (hb_alive and STATE.get("phone_frozen_count", 0) == 0) else screen_n
+        want_screen = (cycle % eff_screen_n == 0) or (key_on and STATE.get("key_hits", 0) > 0)
         return want_ui, want_screen, key_on
 
     async def _check_probe(self, probe, channel):
@@ -4507,6 +4534,19 @@ class Monitor:
 
     async def _periodic_tasks(self, channel, now):
         cfg = self.cfg
+        lobby_max_mins = float(cfg_get(cfg, 'lobby_max_idle_minutes'))
+        lobby_since = STATE.get("lobby_since", 0.0)
+        if (lobby_max_mins >= 2 and STATE.get("lua_hb_active")
+                and lobby_since > 0 and (now - lobby_since) >= lobby_max_mins * 60):
+            waited_m = int((now - lobby_since) // 60)
+            STATE["lobby_since"] = 0.0
+            log(f"🏠 ยืนค้างในล็อบบี้เกิน {waited_m} นาที → สั่ง Rejoin รีเซ็ตสคริปต์ฟาร์ม", YELLOW, force_redraw=True)
+            add_history("Lobby Idle Rejoin", f"ค้างหน้าล็อบบี้นาน {waited_m} นาที")
+            if channel:
+                await send_bot_report(channel, f"🏠 **ตัวละครค้างอยู่หน้าล็อบบี้เกิน {waited_m} นาที** — กำลัง Rejoin รีเซ็ตใหม่", True)
+            await do_rejoin(channel, "✅ รีเซ็ตจากอาการค้างหน้าล็อบบี้สำเร็จ", f"ค้างหน้าล็อบบี้เกิน {waited_m} นาที", force=True)
+            return
+
         auto_rejoin_hrs = float(cfg_get(cfg, 'auto_rejoin_hours'))
         if auto_rejoin_hrs > 0 and now - STATE.get("last_auto_rejoin", 0) >= auto_rejoin_hrs * 3600:
             log(f"⏰ ถึงเวลาบังคับรีจอยอัตโนมัติ (รอบละ {auto_rejoin_hrs} ชม.)", YELLOW, force_redraw=True)
@@ -4650,13 +4690,17 @@ class Monitor:
             _LAST_DASH_RENDER[0] = time.time()
             print_bot_dashboard()
 
-    def _build_live_presence(self):
-        """สร้างการ์ดสถานะสด 4 ชั้น (หัวข้อเกม + รายละเอียดที่อยู่/ไอดี + FPS/Ping/Rejoin + นาฬิกาจับเวลาสีเขียวเดินสด)"""
+    def _build_live_presence(self, advance_slide=False):
+        """สร้างสถานะโปรไฟล์แบบสลับหน้าอัตโนมัติ (Carousel) บนช่อง name + state ที่บัญชี Bot รองรับจริง 100% ไม่โดนตัดคำ"""
         cfg_pid = str(self.cfg.get("place_id") or "").strip()
         map_name = PRESET_MAP_NAMES.get(cfg_pid) or (f"Place {cfg_pid}" if cfg_pid else "Roblox")
         rejoins = STATE.get("rejoin_total", 0)
-        sess_start = STATE.get("session_start", 0.0)
-        ts_dict = {"start": int(sess_start * 1000)} if sess_start > 0 else {}
+        up_sec = int(time.time() - STATE["session_start"]) if STATE.get("session_start", 0) > 0 else 0
+        up_hm = f"{up_sec // 3600}ชม.{(up_sec % 3600) // 60:02d}น." if up_sec >= 3600 else f"{max(1, up_sec // 60)}น."
+
+        if advance_slide:
+            STATE["presence_flip"] = (STATE.get("presence_flip", 0) + 1) % 2
+        slide = STATE.get("presence_flip", 0) % 2
 
         if (STATE.get("bot_unresponsive") or STATE.get("net_dropped")
                 or STATE.get("probe_fail", 0) >= PROBE_FAIL_ALERT
@@ -4666,9 +4710,7 @@ class Monitor:
                 discord.Activity(
                     type=discord.ActivityType.watching,
                     name="⚠️ ระบบเฝ้าระวังฉุกเฉิน",
-                    details="กำลังตรวจสอบสัญญาณ / กู้คืนตัวเครื่อง",
-                    state=f"🔄 รีจอยสะสม {rejoins} ครั้ง",
-                    timestamps=ts_dict,
+                    state=f"กำลังกู้คืนระบบ • รีจอย {rejoins} ครั้ง",
                 ),
             )
 
@@ -4678,9 +4720,7 @@ class Monitor:
                 discord.Activity(
                     type=discord.ActivityType.watching,
                     name=f"⏸️ พักระบบ • {map_name}",
-                    details="หยุดเฝ้าจอชั่วคราว (Paused)",
-                    state=f"🔄 รีจอยสะสม {rejoins} ครั้ง",
-                    timestamps=ts_dict,
+                    state=f"หยุดเฝ้าจอชั่วคราว • รีจอย {rejoins} ครั้ง",
                 ),
             )
 
@@ -4689,10 +4729,8 @@ class Monitor:
                 discord.Status.idle,
                 discord.Activity(
                     type=discord.ActivityType.watching,
-                    name="🔑 รอใส่ Key ตัวรัน",
-                    details=f"แมพ {map_name}",
-                    state="กรุณาใส่ Key เพื่อรันสคริปต์ต่อ",
-                    timestamps=ts_dict,
+                    name=f"🔑 รอใส่ Key • {map_name}",
+                    state="กรุณาใส่ Key ตัวรันเพื่อเริ่มสคริปต์",
                 ),
             )
 
@@ -4702,9 +4740,7 @@ class Monitor:
                 discord.Activity(
                     type=discord.ActivityType.playing,
                     name=map_name,
-                    details="🔄 กำลังดึงตัวละครเข้าแมพ...",
-                    state=f"รีจอยสะสม {rejoins} ครั้ง",
-                    timestamps=ts_dict,
+                    state=f"🔄 กำลังดึงเข้าแมพ • รีจอย {rejoins} ครั้ง",
                 ),
             )
 
@@ -4721,23 +4757,22 @@ class Monitor:
                 where_txt = "อยู่ในล็อบบี้"
 
             uname = (hb.get("user") or "").strip()
-            lvl = (hb.get("level") or "").strip()
-            id_tag = f" • 👤 {uname}" + (f" ({lvl})" if lvl else "") if uname else ""
-            details_line = trim_visible(f"📍 {where_txt}{id_tag}", 60)
-
             fps_v = hb.get("fps", 0)
             ping_v = hb.get("ping", 0)
-            perf_part = f"⚡ {fps_v} FPS · {ping_v}ms • " if fps_v > 0 else ""
-            state_line = f"{perf_part}🔄 รีจอย {rejoins} ครั้ง"
+
+            if slide == 0:
+                id_part = f" • 👤 {uname}" if uname else ""
+                state_line = trim_visible(f"📍 {where_txt}{id_part}", 46)
+            else:
+                perf_part = f"⚡ {fps_v} FPS · {ping_v}ms • " if fps_v > 0 else ""
+                state_line = f"{perf_part}🔄 {rejoins} ครั้ง • ⏱ {up_hm}"
 
             return (
                 discord.Status.online,
                 discord.Activity(
                     type=discord.ActivityType.playing,
                     name=map_name,
-                    details=details_line,
                     state=state_line,
-                    timestamps=ts_dict,
                 ),
             )
 
@@ -4746,44 +4781,67 @@ class Monitor:
             discord.Activity(
                 type=discord.ActivityType.playing,
                 name=map_name,
-                details="🟢 กำลังเฝ้าหน้าจอเกมอัตโนมัติ",
-                state=f"🔄 รีจอยสะสม {rejoins} ครั้ง",
-                timestamps=ts_dict,
+                state=f"🟢 เฝ้าจออัตโนมัติ • 🔄 {rejoins} ครั้ง • ⏱ {up_hm}",
             ),
         )
 
-    async def refresh_discord_presence(self):
+    async def refresh_discord_presence(self, advance_slide=False):
         if not self.bot or self.bot.is_closed() or not self.bot.is_ready():
             return
         try:
-            st, act = self._build_live_presence()
+            st, act = self._build_live_presence(advance_slide=advance_slide)
             await self.bot.change_presence(status=st, activity=act)
         except Exception as e:
             logger.warning("อัปเดต Discord presence ไม่สำเร็จ: %r", e)
 
+    @staticmethod
+    def _load_profile_sync_cache():
+        try:
+            if os.path.isfile(PROFILE_SYNC_CACHE):
+                return read_json(PROFILE_SYNC_CACHE)
+        except Exception:
+            pass
+        return {}
+
+    @staticmethod
+    def _save_profile_sync_cache(data):
+        try:
+            atomic_write_json(PROFILE_SYNC_CACHE, data, private=True)
+        except Exception:
+            pass
+
     async def clear_all_slash_commands(self):
-        """ล้างคำสั่ง Slash Commands (/) เก่าทั้งหมดออกจากทั้ง Global และทุกเซิร์ฟเวอร์ เพื่อให้หน้าโปรไฟล์สะอาด"""
+        """ล้างคำสั่ง Slash Commands (/) เก่าออกจาก Global และทุกเซิร์ฟเวอร์ (จดจำแคชไว้ ไม่ยิงซ้ำทุกครั้งที่รีสตาร์ตกันโดน Rate Limit)"""
         if not self.bot or not self.bot.application_id:
             return
-        app_id = self.bot.application_id
+        app_id = str(self.bot.application_id)
+        guild_ids = sorted(str(g.id) for g in getattr(self.bot, "guilds", ()))
+        cache = self._load_profile_sync_cache()
+        done_key = f"{app_id}:{','.join(guild_ids)}"
+        if cache.get("slash_cleared_key") == done_key:
+            return
+
         Route = discord.http.Route
-        cleared = 0
+        ok_all = True
         try:
             await self.bot.http.request(Route("PUT", "/applications/{app_id}/commands", app_id=app_id), json=[])
-            cleared += 1
         except Exception as e:
+            ok_all = False
             logger.warning("ล้าง Global Slash Commands ไม่สำเร็จ: %r", e)
 
-        for g in list(getattr(self.bot, "guilds", ())):
+        for gid in guild_ids:
             try:
                 await self.bot.http.request(
-                    Route("PUT", "/applications/{app_id}/guilds/{guild_id}/commands", app_id=app_id, guild_id=g.id),
+                    Route("PUT", "/applications/{app_id}/guilds/{guild_id}/commands", app_id=app_id, guild_id=gid),
                     json=[],
                 )
-                cleared += 1
             except Exception as e:
-                logger.warning("ล้าง Guild Slash Commands (%s) ไม่สำเร็จ: %r", g.id, e)
-        if cleared:
+                ok_all = False
+                logger.warning("ล้าง Guild Slash Commands (%s) ไม่สำเร็จ: %r", gid, e)
+
+        if ok_all:
+            cache["slash_cleared_key"] = done_key
+            self._save_profile_sync_cache(cache)
             log("🧹 ล้างคำสั่ง Slash Commands (/) ออกจากโปรไฟล์บอทเรียบร้อย", GREEN)
 
     @staticmethod
@@ -4863,36 +4921,46 @@ class Monitor:
         return cls._encode_png_rgb(w, h, buf)
 
     async def update_bot_profile_bio(self):
-        """ตั้งหัวข้อบนโปรไฟล์สั้นๆ เฉพาะชื่อระบบ ROBLOX AUTO REJOIN และใส่ Avatar + Banner อัตโนมัติหากยังว่าง"""
-        if not self.bot:
+        """ตรวจก่อนแก้ไข: ตั้งชื่อระบบ ROBLOX AUTO REJOIN และใส่ Avatar + Banner เฉพาะเมื่อยังไม่ตรงหรือยังว่าง ป้องกันติด Rate Limit"""
+        if not self.bot or not self.bot.application_id:
             return
+        app_id = str(self.bot.application_id)
+        bio_title = f"🤖 **ROBLOX AUTO REJOIN** `v{BOT_VERSION}`"
+        cache = self._load_profile_sync_cache()
         Route = discord.http.Route
-        try:
-            bio_title = f"🤖 **ROBLOX AUTO REJOIN** `v{BOT_VERSION}`"
-            await self.bot.http.request(Route("PATCH", "/applications/@me"), json={"description": bio_title})
-        except Exception as e:
-            logger.warning("อัปเดตคำอธิบายโปรไฟล์บอทไม่สำเร็จ: %r", e)
 
-        # ตรวจว่าบอทยังเป็นรูปโปรไฟล์หรือแบนเนอร์ว่างเปล่าของ Discord หรือไม่ ถ้ายังว่างให้สร้างและใส่ให้อัตโนมัติ!
-        try:
-            me_data = await self.bot.http.request(Route("GET", "/users/@me"))
-            need_avatar = not me_data.get("avatar")
-            need_banner = not me_data.get("banner")
-            if need_avatar or need_banner:
-                patch_payload = {}
-                if need_avatar:
-                    av_bytes = await asyncio.to_thread(self._build_default_avatar_png)
-                    patch_payload["avatar"] = "data:image/png;base64," + base64.b64encode(av_bytes).decode("ascii")
-                if need_banner:
-                    bn_bytes = await asyncio.to_thread(self._build_default_banner_png)
-                    patch_payload["banner"] = "data:image/png;base64," + base64.b64encode(bn_bytes).decode("ascii")
-                await self.bot.http.request(Route("PATCH", "/users/@me"), json=patch_payload)
-                log("🎨 ตั้งค่ารูป Avatar / Banner บนโปรไฟล์บอทให้อัตโนมัติเรียบร้อย", GREEN)
-        except Exception as e:
-            logger.warning("ตั้งค่า Avatar/Banner อัตโนมัติไม่สำเร็จ: %r", e)
+        if cache.get(f"bio:{app_id}") != bio_title:
+            try:
+                app_info = await self.bot.http.request(Route("GET", "/applications/@me"))
+                if (app_info.get("description") or "").strip() != bio_title:
+                    await self.bot.http.request(Route("PATCH", "/applications/@me"), json={"description": bio_title})
+                cache[f"bio:{app_id}"] = bio_title
+                self._save_profile_sync_cache(cache)
+            except Exception as e:
+                logger.warning("อัปเดตคำอธิบายโปรไฟล์บอทไม่สำเร็จ: %r", e)
+
+        if not cache.get(f"art:{app_id}"):
+            try:
+                me_data = await self.bot.http.request(Route("GET", "/users/@me"))
+                need_avatar = not me_data.get("avatar")
+                need_banner = not me_data.get("banner")
+                if need_avatar or need_banner:
+                    patch_payload = {}
+                    if need_avatar:
+                        av_bytes = await asyncio.to_thread(self._build_default_avatar_png)
+                        patch_payload["avatar"] = "data:image/png;base64," + base64.b64encode(av_bytes).decode("ascii")
+                    if need_banner:
+                        bn_bytes = await asyncio.to_thread(self._build_default_banner_png)
+                        patch_payload["banner"] = "data:image/png;base64," + base64.b64encode(bn_bytes).decode("ascii")
+                    await self.bot.http.request(Route("PATCH", "/users/@me"), json=patch_payload)
+                    log("🎨 ตั้งค่ารูป Avatar / Banner บนโปรไฟล์บอทให้อัตโนมัติเรียบร้อย", GREEN)
+                cache[f"art:{app_id}"] = True
+                self._save_profile_sync_cache(cache)
+            except Exception as e:
+                logger.warning("ตั้งค่า Avatar/Banner อัตโนมัติไม่สำเร็จ: %r", e)
 
     async def _presence_refresh_body(self):
-        await self.refresh_discord_presence()
+        await self.refresh_discord_presence(advance_slide=True)
 
     async def start_services(self, channel):
         touch_heartbeat()
@@ -5151,11 +5219,15 @@ def _atomic_write_bytes(path, data):
         raise
 
 def _download_update(url, wait_seconds):
+    if not str(url).startswith("https://"):
+        return None, "อนุญาตเฉพาะลิงก์อัปเดตที่เป็น HTTPS เท่านั้น"
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "rbbot-updater"})
     deadline = time.time() + max(0, wait_seconds)
     while True:
         try:
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with urllib.request.urlopen(req, timeout=20, context=ssl_ctx) as r:
                 data = r.read(UPDATE_MAX_BYTES + 1)
             if len(data) > UPDATE_MAX_BYTES:
                 return None, "ไฟล์ใหญ่เกินกำหนด"
@@ -5171,9 +5243,12 @@ def _download_update(url, wait_seconds):
         time.sleep(5)
 
 # compat markers for legacy updater: _read_device_temperature DEVICE HEALTH DEVICE & BOT
-def _validate_update(data):
+def _validate_update(data, expected_sha256=""):
     if len(data) < UPDATE_MIN_BYTES:
         return "ไฟล์เล็กผิดปกติ"
+    exp = str(expected_sha256 or "").strip().lower()
+    if exp and _sha256(data).lower() != exp:
+        return "ค่า SHA-256 ของไฟล์ไม่ตรงกับที่ล็อกไว้ (update_sha256)"
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
@@ -5214,7 +5289,7 @@ def self_update(cfg, wait_seconds=90):
     data, err = _download_update(UPDATE_URL, wait_seconds)
     if data is None:
         return EXIT_ERROR, f"ดาวน์โหลดอัปเดตไม่สำเร็จ: {err}"
-    problem = _validate_update(data)
+    problem = _validate_update(data, cfg_get(cfg, "update_sha256"))
     if problem:
         return EXIT_ERROR, f"ไฟล์อัปเดตใช้ไม่ได้: {problem}"
     new_id = _sha256(data)
