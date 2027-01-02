@@ -22,6 +22,9 @@ import signal
 import fcntl
 import select
 import atexit
+import zlib
+import struct
+import base64
 import urllib.error
 import urllib.request
 from html import unescape as html_unescape
@@ -151,7 +154,7 @@ REJOIN_HARD_TIMEOUT_EXTRA = 150
 FATAL_CONFIRM = 3
 FATAL_RETRY_SECONDS = 1800
 KEY_PANEL_CONFIRM = 2
-BOT_VERSION = "2.7.2"
+BOT_VERSION = "2.7.4"
 MSG_TTL = 60  # ทุกข้อความที่บอทส่งจะถูกลบอัตโนมัติภายใน 60 วินาที
 CONFIRM_MSG_TTL = 180  # ข้อความยืนยันปุ่มอันตรายให้เวลาอ่านและรันคำสั่งนานขึ้น
 DEFAULT_TARGET_SW_DP = 800  # ค่า Smallest Width (dp) สำหรับ 1-Click Setting
@@ -3631,8 +3634,6 @@ class MapModal(discord.ui.Modal, title='ตั้งค่าเปลี่ย�
         save_config(CFG)
         add_history("Map Change", f"{old_pid} → {pid} โดย {interaction.user.name}")
         log(f"เปลี่ยนแมพเป็น {pid}", YELLOW)
-        if ACTIVE_MONITOR[0] is not None:
-            spawn(ACTIVE_MONITOR[0].update_bot_profile_bio())
         await interaction.response.send_message(f"✅ บันทึกแมพ `{pid}`! กำลังดึงเข้าเกม...", ephemeral=True, delete_after=MSG_TTL)
         spawn(do_rejoin(interaction.channel, f"✅ เปลี่ยนเป็นแมพ `{pid}` เสร็จสิ้น",
                         f"เปลี่ยนแมพโดย {interaction.user.name}", force=True))
@@ -4650,12 +4651,12 @@ class Monitor:
             print_bot_dashboard()
 
     def _build_live_presence(self):
-        """สร้างสถานะจุดสี (Online/Idle/DND) และข้อความโปรไฟล์แบบสดตามสถานะจริงของเกมและบอท"""
+        """สร้างการ์ดสถานะสด 4 ชั้น (หัวข้อเกม + รายละเอียดที่อยู่/ไอดี + FPS/Ping/Rejoin + นาฬิกาจับเวลาสีเขียวเดินสด)"""
         cfg_pid = str(self.cfg.get("place_id") or "").strip()
         map_name = PRESET_MAP_NAMES.get(cfg_pid) or (f"Place {cfg_pid}" if cfg_pid else "Roblox")
         rejoins = STATE.get("rejoin_total", 0)
-        up_sec = int(time.time() - STATE["session_start"]) if STATE.get("session_start", 0) > 0 else 0
-        up_hm = f"{up_sec // 3600}ชม. {(up_sec % 3600) // 60}น." if up_sec >= 3600 else f"{max(1, up_sec // 60)} นาที"
+        sess_start = STATE.get("session_start", 0.0)
+        ts_dict = {"start": int(sess_start * 1000)} if sess_start > 0 else {}
 
         if (STATE.get("bot_unresponsive") or STATE.get("net_dropped")
                 or STATE.get("probe_fail", 0) >= PROBE_FAIL_ALERT
@@ -4664,8 +4665,10 @@ class Monitor:
                 discord.Status.dnd,
                 discord.Activity(
                     type=discord.ActivityType.watching,
-                    name="⚠️ ระบบแจ้งเตือนผิดปกติ",
-                    state=f"กำลังตรวจสอบ/กู้คืน • รีจอย {rejoins} ครั้ง",
+                    name="⚠️ ระบบเฝ้าระวังฉุกเฉิน",
+                    details="กำลังตรวจสอบสัญญาณ / กู้คืนตัวเครื่อง",
+                    state=f"🔄 รีจอยสะสม {rejoins} ครั้ง",
+                    timestamps=ts_dict,
                 ),
             )
 
@@ -4674,8 +4677,10 @@ class Monitor:
                 discord.Status.idle,
                 discord.Activity(
                     type=discord.ActivityType.watching,
-                    name=f"⏸️ พักระบบชั่วคราว • {map_name}",
-                    state=f"กด ▶️ เดินต่อ ที่การ์ดเพื่อเริ่มใหม่ • v{BOT_VERSION}",
+                    name=f"⏸️ พักระบบ • {map_name}",
+                    details="หยุดเฝ้าจอชั่วคราว (Paused)",
+                    state=f"🔄 รีจอยสะสม {rejoins} ครั้ง",
+                    timestamps=ts_dict,
                 ),
             )
 
@@ -4684,8 +4689,10 @@ class Monitor:
                 discord.Status.idle,
                 discord.Activity(
                     type=discord.ActivityType.watching,
-                    name="🔑 รอใส่ Key ของตัวรัน",
-                    state=f"แมพ {map_name} • v{BOT_VERSION}",
+                    name="🔑 รอใส่ Key ตัวรัน",
+                    details=f"แมพ {map_name}",
+                    state="กรุณาใส่ Key เพื่อรันสคริปต์ต่อ",
+                    timestamps=ts_dict,
                 ),
             )
 
@@ -4694,8 +4701,10 @@ class Monitor:
                 discord.Status.dnd,
                 discord.Activity(
                     type=discord.ActivityType.playing,
-                    name=f"🔄 กำลังเข้าแมพ {map_name}...",
-                    state=f"รีจอยสะสม {rejoins} ครั้ง • รันมา {up_hm}",
+                    name=map_name,
+                    details="🔄 กำลังดึงตัวละครเข้าแมพ...",
+                    state=f"รีจอยสะสม {rejoins} ครั้ง",
+                    timestamps=ts_dict,
                 ),
             )
 
@@ -4710,24 +4719,36 @@ class Monitor:
                 where_txt = "อยู่ในดันเจี้ยน"
             else:
                 where_txt = "อยู่ในล็อบบี้"
+
+            uname = (hb.get("user") or "").strip()
+            lvl = (hb.get("level") or "").strip()
+            id_tag = f" • 👤 {uname}" + (f" ({lvl})" if lvl else "") if uname else ""
+            details_line = trim_visible(f"📍 {where_txt}{id_tag}", 60)
+
             fps_v = hb.get("fps", 0)
             ping_v = hb.get("ping", 0)
             perf_part = f"⚡ {fps_v} FPS · {ping_v}ms • " if fps_v > 0 else ""
+            state_line = f"{perf_part}🔄 รีจอย {rejoins} ครั้ง"
+
             return (
                 discord.Status.online,
                 discord.Activity(
                     type=discord.ActivityType.playing,
-                    name=f"{map_name} • {where_txt}",
-                    state=f"{perf_part}รีจอย {rejoins} ครั้ง • ⏱ {up_hm}",
+                    name=map_name,
+                    details=details_line,
+                    state=state_line,
+                    timestamps=ts_dict,
                 ),
             )
 
         return (
             discord.Status.online,
             discord.Activity(
-                type=discord.ActivityType.watching,
-                name=f"🟢 เฝ้าจอ {map_name}",
-                state=f"รีจอยสะสม {rejoins} ครั้ง • รันมา {up_hm} • v{BOT_VERSION}",
+                type=discord.ActivityType.playing,
+                name=map_name,
+                details="🟢 กำลังเฝ้าหน้าจอเกมอัตโนมัติ",
+                state=f"🔄 รีจอยสะสม {rejoins} ครั้ง",
+                timestamps=ts_dict,
             ),
         )
 
@@ -4765,24 +4786,110 @@ class Monitor:
         if cleared:
             log("🧹 ล้างคำสั่ง Slash Commands (/) ออกจากโปรไฟล์บอทเรียบร้อย", GREEN)
 
+    @staticmethod
+    def _encode_png_rgb(width, height, rgb_bytes):
+        def _chunk(tag, data):
+            return (
+                struct.pack(">I", len(data))
+                + tag
+                + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+            )
+        raw = bytearray()
+        stride = width * 3
+        for y in range(height):
+            raw.append(0)
+            raw.extend(rgb_bytes[y * stride:(y + 1) * stride])
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", ihdr)
+            + _chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+            + _chunk(b"IEND", b"")
+        )
+
+    @classmethod
+    def _build_default_avatar_png(cls, size=256):
+        buf = bytearray(size * size * 3)
+        c = size / 2.0
+        glyph_R = ("11110", "10001", "10001", "11110", "10100", "10010", "10001")
+        glyph_J = ("00111", "00010", "00010", "00010", "10010", "10010", "01100")
+        scale = 14
+        tw, th = 11 * scale, 7 * scale
+        gx0, gy0 = (size - tw) // 2, (size - th) // 2
+        for y in range(size):
+            for x in range(size):
+                dist = math.hypot(x - c, y - c)
+                r = int(14 + 18 * (y / size))
+                g = int(18 + 26 * (x / size))
+                b = int(38 + 48 * (y / size))
+                ring = max(0.0, 1.0 - abs(dist - 106.0) / 5.5)
+                glow = max(0.0, 1.0 - dist / 115.0) ** 2
+                r = min(255, int(r + 70 * ring + 25 * glow))
+                g = min(255, int(g + 235 * ring + 55 * glow))
+                b = min(255, int(b + 190 * ring + 80 * glow))
+                lx, ly = x - gx0, y - gy0
+                if 0 <= lx < tw and 0 <= ly < th:
+                    ci, ri = lx // scale, ly // scale
+                    px_c, py_c = lx % scale, ly % scale
+                    hit = (glyph_R[ri][ci] == "1") if ci < 5 else (glyph_J[ri][ci - 6] == "1" if ci >= 6 else False)
+                    if hit and 1 <= px_c < scale - 1 and 1 <= py_c < scale - 1:
+                        r, g, b = 120, 252, 196
+                idx = (y * size + x) * 3
+                buf[idx], buf[idx + 1], buf[idx + 2] = r, g, b
+        return cls._encode_png_rgb(size, size, buf)
+
+    @classmethod
+    def _build_default_banner_png(cls, w=680, h=240):
+        buf = bytearray(w * h * 3)
+        cx, cy = w * 0.75, h * 0.5
+        for y in range(h):
+            ny = y / h
+            for x in range(w):
+                nx = x / w
+                r = int(14 + 28 * nx + 18 * (1.0 - ny))
+                g = int(16 + 22 * ny + 32 * max(0.0, 1.0 - abs(nx - 0.5) * 1.8))
+                b = int(34 + 65 * nx + 30 * (1.0 - ny))
+                if (x % 24 == 0) or (y % 24 == 0):
+                    r, g, b = min(255, r + 9), min(255, g + 15), min(255, b + 26)
+                dist = math.hypot(x - cx, y - cy)
+                ring = max(0.0, 1.0 - abs(dist - 66.0) / 6.5)
+                glow = max(0.0, 1.0 - dist / 135.0) ** 2
+                r = min(255, int(r + 85 * ring + 40 * glow))
+                g = min(255, int(g + 225 * ring + 80 * glow))
+                b = min(255, int(b + 255 * ring + 105 * glow))
+                idx = (y * w + x) * 3
+                buf[idx], buf[idx + 1], buf[idx + 2] = r, g, b
+        return cls._encode_png_rgb(w, h, buf)
+
     async def update_bot_profile_bio(self):
-        """ตั้งค่าข้อความแนะนำตัว (About Me / เกี่ยวกับฉัน) บนหน้าโปรไฟล์บอทอัตโนมัติ"""
+        """ตั้งหัวข้อบนโปรไฟล์สั้นๆ เฉพาะชื่อระบบ ROBLOX AUTO REJOIN และใส่ Avatar + Banner อัตโนมัติหากยังว่าง"""
         if not self.bot:
             return
-        cfg_pid = str(self.cfg.get("place_id") or "").strip()
-        map_txt = format_map_label(cfg_pid) if cfg_pid else "ยังไม่ได้ระบุ"
-        bio = (
-            f"🤖 **ROBLOX AUTO BOT v{BOT_VERSION}**\n"
-            f"ระบบเฝ้าหน้าจอ & ดึงกลับเข้าแมพอัตโนมัติ 24 ชม.\n\n"
-            f"🎮 **แมพหลัก:** `{map_txt}`\n"
-            f"⚡ **ระบบ:** Auto 800dp • Lua Real-Time • กู้เครื่องค้างอัตโนมัติ\n"
-            f"🎛️ **วิธีใช้งาน:** กดปุ่มควบคุมใต้การ์ดรายงานในห้องแชทได้ทันที"
-        )[:390]
+        Route = discord.http.Route
         try:
-            Route = discord.http.Route
-            await self.bot.http.request(Route("PATCH", "/applications/@me"), json={"description": bio})
+            bio_title = f"🤖 **ROBLOX AUTO REJOIN** `v{BOT_VERSION}`"
+            await self.bot.http.request(Route("PATCH", "/applications/@me"), json={"description": bio_title})
         except Exception as e:
             logger.warning("อัปเดตคำอธิบายโปรไฟล์บอทไม่สำเร็จ: %r", e)
+
+        # ตรวจว่าบอทยังเป็นรูปโปรไฟล์หรือแบนเนอร์ว่างเปล่าของ Discord หรือไม่ ถ้ายังว่างให้สร้างและใส่ให้อัตโนมัติ!
+        try:
+            me_data = await self.bot.http.request(Route("GET", "/users/@me"))
+            need_avatar = not me_data.get("avatar")
+            need_banner = not me_data.get("banner")
+            if need_avatar or need_banner:
+                patch_payload = {}
+                if need_avatar:
+                    av_bytes = await asyncio.to_thread(self._build_default_avatar_png)
+                    patch_payload["avatar"] = "data:image/png;base64," + base64.b64encode(av_bytes).decode("ascii")
+                if need_banner:
+                    bn_bytes = await asyncio.to_thread(self._build_default_banner_png)
+                    patch_payload["banner"] = "data:image/png;base64," + base64.b64encode(bn_bytes).decode("ascii")
+                await self.bot.http.request(Route("PATCH", "/users/@me"), json=patch_payload)
+                log("🎨 ตั้งค่ารูป Avatar / Banner บนโปรไฟล์บอทให้อัตโนมัติเรียบร้อย", GREEN)
+        except Exception as e:
+            logger.warning("ตั้งค่า Avatar/Banner อัตโนมัติไม่สำเร็จ: %r", e)
 
     async def _presence_refresh_body(self):
         await self.refresh_discord_presence()
